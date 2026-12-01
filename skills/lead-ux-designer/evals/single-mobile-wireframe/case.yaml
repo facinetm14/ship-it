@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: single-mobile-wireframe
+expected_outcome: |
+  Exactly one light-theme mobile PNG shows the requested task and primary action. The agent delivers it directly without asking for information already present.

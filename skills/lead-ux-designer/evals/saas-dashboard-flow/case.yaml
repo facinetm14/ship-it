@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: saas-dashboard-flow
+expected_outcome: |
+  The result contains a coherent product framing, a shared design system, realistic desktop/mobile HTML prototypes, and PNG captures covering the dashboard flow and key interface states.

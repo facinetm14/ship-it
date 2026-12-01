@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: mobile-finance-onboarding
+expected_outcome: |
+  The result contains a mobile-first onboarding flow with identity, bank connection, security, failure recovery, accessibility states, realistic copy, HTML prototypes, and PNG captures.
