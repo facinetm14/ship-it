@@ -11,6 +11,19 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - run: git init "local fixture"
+      - name: Install and initialize the project-local CLI
+        shell: bash
+        working-directory: local fixture
+        run: |
+          npm init -y
+          echo 'allow-git=root' > .npmrc
+          git_url=$(node -p "'git+' + require('node:url').pathToFileURL(require('node:path').resolve('..')).href")
+          npm install --save-dev "$git_url"
+          npm ci
+          npx --no ship-it init
+          test -f .ship-it.json
+          test -f .agents/skills/implement-spec/SKILL.md
       - run: npm test
       - run: npm pack --dry-run
       - run: npm install --global .
