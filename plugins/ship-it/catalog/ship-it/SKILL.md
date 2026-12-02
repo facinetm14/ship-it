@@ -8,7 +8,7 @@ argument-hint: "<ticket-or-spec-number...> [--jobs 1..3]"
 
 You are the only orchestrator. Ship It owns the state machine, worktrees, hooks, GitHub, limits, evidence and reports. You delegate each stage to a fresh subagent and apply Ship It's next action. Never run `codex exec`, `claude -p`, or another top-level agent CLI from this skill.
 
-From the primary project run `node .ship-it/cli.mjs <arguments>` for each command. For `--init`, invoke the installed Ship It entry skill to initialize the current checkout. Every `orchestrate` command prints one JSON action.
+From the primary project run `node .ship-it/cli.mjs <arguments>` for each command. For `init` (or `--init`), run `node .ship-it/cli.mjs init --agent <host>` in an initialized checkout. On a fresh checkout, use the installed plugin entry. Every `orchestrate` command prints one JSON action.
 
 ## Ticket loop
 

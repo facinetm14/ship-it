@@ -109,7 +109,7 @@ async function execute(r, id, recheck) {
 async function main() {
   if (!command || ["--help", "help", "-h"].includes(command)) {
     console.log(
-      "ship-it --init [--agent <name>] [skill...] | orchestrate start|next|ci|status|release|recheck <ticket> | orchestrate submit <ticket> <result.json> | orchestrate decide <ticket> yes|no [--timeout] | orchestrate plan-spec <spec...> [--jobs 1..3] | run <ticket> | resume <ticket> [--recheck] | wait <ticket> | wait-spec <spec...> | status | decide <ticket> yes|no | tickets <parent> <graph.json> | run-spec <spec...> [--jobs 1..3]",
+      "ship-it init [--agent <name>] [skill...] | orchestrate start|next|ci|status|release|recheck <ticket> | orchestrate submit <ticket> <result.json> | orchestrate decide <ticket> yes|no [--timeout] | orchestrate plan-spec <spec...> [--jobs 1..3] | run <ticket> | resume <ticket> [--recheck] | wait <ticket> | wait-spec <spec...> | status | decide <ticket> yes|no | tickets <parent> <graph.json> | run-spec <spec...> [--jobs 1..3]",
     );
     return;
   }
