@@ -347,14 +347,14 @@ async function cleanupSandbox(ctx) {
 }
 
 async function createSandbox(ctx, prefix) {
-  if (ctx.s.sandbox && fs.existsSync(ctx.s.sandbox))
-    return ctx.s.sandbox;
-  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  await ctx.git("worktree", "add", "--detach", sandbox, ctx.s.sha);
-  await provisionWorktree(ctx.repo, sandbox);
-  ctx.s.sandbox = sandbox;
-  save(ctx.file, ctx.s);
-  return sandbox;
+  if (!ctx.s.sandbox || !fs.existsSync(ctx.s.sandbox)) {
+    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+    await ctx.git("worktree", "add", "--detach", sandbox, ctx.s.sha);
+    ctx.s.sandbox = sandbox;
+    save(ctx.file, ctx.s);
+  }
+  await provisionWorktree(ctx.repo, ctx.s.sandbox);
+  return ctx.s.sandbox;
 }
 
 async function markRepair(ctx, feedback) {

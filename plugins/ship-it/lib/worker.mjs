@@ -270,8 +270,8 @@ export async function worker(
               path.join(os.tmpdir(), "ship-it-validation-"),
             );
             await git("worktree", "add", "--detach", sandbox, s.sha);
-            await provisionWorktree(repo, sandbox);
             try {
+              await provisionWorktree(repo, sandbox);
               await hooks("setup", sandbox);
               try {
                 await hooks("acceptance", sandbox);
@@ -356,8 +356,8 @@ export async function worker(
       if (s.stage === "ui-test") {
         const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "ship-it-ui-"));
         await git("worktree", "add", "--detach", sandbox, s.sha);
-        await provisionWorktree(repo, sandbox);
         try {
+          await provisionWorktree(repo, sandbox);
           const result = validation(
             await call(
               "ui-test",

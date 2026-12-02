@@ -36,6 +36,7 @@ jobs:
           git init "$RUNNER_TEMP/project"
           cd "$RUNNER_TEMP/project"
           helper=$(find "$CODEX_HOME/plugins/cache/facinetm14/ship-it" -path '*/bin/ship-it.mjs' -print -quit)
+          cmp "$helper" "$GITHUB_WORKSPACE/plugins/ship-it/bin/ship-it.mjs"
           node "$helper" --init --agent codex
           git check-ignore .ship-it/cli.mjs
           node .ship-it/cli.mjs --help
