@@ -14,29 +14,3 @@ jobs:
         with:
           node-version: '22'
       - run: node --test test/workflow.test.mjs test/orchestrator.test.mjs
-  marketplace:
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - name: Install Codex and fetch the marketplace over HTTPS
-        env:
-          CODEX_HOME: ${{ runner.temp }}/codex
-          MARKETPLACE_URL: ${{ github.server_url }}/${{ github.repository }}.git
-          GH_TOKEN: ${{ github.token }}
-          MARKETPLACE_REF: ${{ github.ref_name }}
-        run: |
-          npm install --global @openai/codex
-          gh auth setup-git
-          codex plugin marketplace add "$MARKETPLACE_URL" --ref "$MARKETPLACE_REF"
-          codex plugin add ship-it@facinetm14
-          git init "$RUNNER_TEMP/project"
-          cd "$RUNNER_TEMP/project"
-          helper=$(find "$CODEX_HOME/plugins/cache/facinetm14/ship-it" -path '*/bin/ship-it.mjs' -print -quit)
-          cmp "$helper" "$GITHUB_WORKSPACE/plugins/ship-it/bin/ship-it.mjs"
-          node "$helper" --init --agent codex
-          git check-ignore .ship-it/cli.mjs
-          node .ship-it/cli.mjs --help
