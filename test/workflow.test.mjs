@@ -3,12 +3,12 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import os from "node:os";
 import fs from "node:fs";
-import { repo as getRepo, run, read, save } from "../lib/system.mjs";
-import { validateGraph } from "../lib/github.mjs";
-import { install } from "../lib/install.mjs";
-import { worker, claim, runDir } from "../lib/worker.mjs";
-import { ciResult, diffSize } from "../lib/delivery.mjs";
-import { validation, acceptance, findings } from "../lib/agents.mjs";
+import { repo as getRepo, run, read, save } from "../plugins/ship-it/lib/system.mjs";
+import { validateGraph } from "../plugins/ship-it/lib/github.mjs";
+import { install } from "../plugins/ship-it/lib/install.mjs";
+import { worker, claim, runDir } from "../plugins/ship-it/lib/worker.mjs";
+import { ciResult, diffSize } from "../plugins/ship-it/lib/delivery.mjs";
+import { validation, acceptance, findings } from "../plugins/ship-it/lib/agents.mjs";
 
 const graph = {
   criteria: ["C1"],
@@ -86,10 +86,23 @@ test("real worktree to PR: repair, independent checkout, interrupted publication
     store: path.join(root, ".git", "ship-it"),
     config: path.join(root, ".ship-it.json"),
   };
+  const custom = path.join(root, ".agents", "skills", "code-review");
+  fs.mkdirSync(custom, { recursive: true });
+  fs.writeFileSync(path.join(custom, "SKILL.md"), "project reviewer");
   install(r);
+  assert.deepEqual(fs.readdirSync(custom), ["SKILL.md"]);
   const skill = path.join(root, ".agents", "skills", "tdd", "SKILL.md");
+  const relay = fs.readFileSync(skill, "utf8").match(/\[the project skill\]\(([^)]+)\)/)[1];
+  const canonical = path.resolve(path.dirname(skill), relay);
+  assert.ok(fs.existsSync(path.join(path.dirname(canonical), "references", "choosing-behavior-tests.md")));
+  for (const name of ["writing-for-agents", "release-it", "frontend-design", "software-architect", "securize-it"])
+    assert.ok(fs.existsSync(path.join(root, ".agents", "skills", name, "SKILL.md")));
+  fs.writeFileSync(canonical, "catalog adaptation");
   fs.writeFileSync(skill, "project adaptation");
   install(r);
+  assert.equal(await git("check-ignore", ".ship-it/cli.mjs"), ".ship-it/cli.mjs");
+  assert.equal(fs.readFileSync(path.join(root, ".gitignore"), "utf8"), "/.ship-it/\n");
+  assert.equal(fs.readFileSync(canonical, "utf8"), "catalog adaptation");
   assert.equal(fs.readFileSync(skill, "utf8"), "project adaptation");
   save(r.config, {
     agent: "codex",
@@ -141,10 +154,11 @@ test("real worktree to PR: repair, independent checkout, interrupted publication
     },
   };
   let work;
-  async function invoke({ role, cwd }) {
+  async function invoke({ role, cwd, prompt }) {
     stages.push(role);
     if (role === "implement") {
       work = cwd;
+      assert.equal(fs.readFileSync(path.join(cwd, ".ship-it/skills/tdd/SKILL.md"), "utf8"), "catalog adaptation");
       const n = stages.filter((s) => s === "implement").length;
       fs.mkdirSync(path.join(cwd, "apps", "front"), { recursive: true });
       fs.writeFileSync(
@@ -174,6 +188,7 @@ test("real worktree to PR: repair, independent checkout, interrupted publication
         },
       ]);
     }
+    assert.match(prompt, /project reviewer/);
     return stages.filter((s) => s === "review").length === 1
       ? '[{"severity":"high","impact":"invalid record","evidence":"missing final newline"}]'
       : "[]";
@@ -209,9 +224,9 @@ test("real worktree to PR: repair, independent checkout, interrupted publication
   );
 });
 
-import { answer, awaitDecision } from "../lib/decision.mjs";
-import { publish } from "../lib/github.mjs";
-import { schedule } from "../lib/schedule.mjs";
+import { answer, awaitDecision } from "../plugins/ship-it/lib/decision.mjs";
+import { publish } from "../plugins/ship-it/lib/github.mjs";
+import { schedule } from "../plugins/ship-it/lib/schedule.mjs";
 test("optional decision survives restart and expiration is a no", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "decision-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -308,7 +323,7 @@ test("three specs share slots and a dependent child waits for human merge", asyn
   assert.deepEqual(done.sort(), ["11", "12", "21", "31"]);
 });
 
-import { verifyActions } from "../lib/agents.mjs";
+import { verifyActions } from "../plugins/ship-it/lib/agents.mjs";
 test("a claimed passing scenario requires a matching observed tool call", () => {
   const result = JSON.stringify([{ status: "pass", command: "npm run e2e" }]);
   assert.throws(
@@ -318,7 +333,7 @@ test("a claimed passing scenario requires a matching observed tool call", () => 
   verifyActions(result, new Set(["/bin/sh -c 'npm run e2e'"]));
 });
 
-import { leaves } from "../lib/github.mjs";
+import { leaves } from "../plugins/ship-it/lib/github.mjs";
 test("an oversized child runs through its testable grandchildren", async () => {
   const terminal = { number: 3, state: "open" };
   const list = async (path) => {

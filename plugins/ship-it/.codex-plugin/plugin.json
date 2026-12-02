@@ -1,0 +1,6 @@
+{
+  "name": "ship-it",
+  "version": "0.1.0",
+  "description": "Orchestrate ticket delivery from an agent session.",
+  "skills": "./skills/"
+}

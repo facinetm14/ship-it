@@ -1,5 +1,7 @@
 name: Verify Ship It
 on: [push, pull_request]
+permissions:
+  contents: read
 jobs:
   workflow:
     strategy:
@@ -11,23 +13,29 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: git init "local fixture"
-      - name: Install and initialize the project-local CLI
-        shell: bash
-        working-directory: local fixture
+      - run: node --test test/workflow.test.mjs test/orchestrator.test.mjs
+  marketplace:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install Codex and fetch the marketplace over HTTPS
+        env:
+          CODEX_HOME: ${{ runner.temp }}/codex
+          MARKETPLACE_URL: ${{ github.server_url }}/${{ github.repository }}.git
+          GH_TOKEN: ${{ github.token }}
+          MARKETPLACE_REF: ${{ github.ref_name }}
         run: |
-          npm init -y
-          echo 'allow-git=root' > .npmrc
-          git_url=$(node -p "'git+' + require('node:url').pathToFileURL(require('node:path').resolve('..')).href")
-          npm install --save-dev "$git_url"
-          npm ci
-          npx --no ship-it init
-          test -f .ship-it.json
-          test -f .agents/skills/implement-spec/SKILL.md
-      - run: npm test
-      - run: npm pack --dry-run
-      - run: npm install --global .
-      - run: ship-it --help
-      - run: git init "portable fixture"
-      - run: ship-it init
-        working-directory: portable fixture
+          npm install --global @openai/codex
+          gh auth setup-git
+          codex plugin marketplace add "$MARKETPLACE_URL" --ref "$MARKETPLACE_REF"
+          codex plugin add ship-it@facinetm14
+          git init "$RUNNER_TEMP/project"
+          cd "$RUNNER_TEMP/project"
+          helper=$(find "$CODEX_HOME/plugins/cache/facinetm14/ship-it" -path '*/bin/ship-it.mjs' -print -quit)
+          node "$helper" --init --agent codex
+          git check-ignore .ship-it/cli.mjs
+          node .ship-it/cli.mjs --help

@@ -1,0 +1,11 @@
+{
+  "name": "facinetm14",
+  "plugins": [
+    {
+      "name": "ship-it",
+      "source": { "source": "local", "path": "./plugins/ship-it" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Developer Tools"
+    }
+  ]
+}

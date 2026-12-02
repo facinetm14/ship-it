@@ -1,0 +1,8 @@
+{
+  "name": "ship-it",
+  "description": "Deliver approved tickets from the current agent session.",
+  "version": "0.1.0",
+  "author": {
+    "name": "facinetm14"
+  }
+}
