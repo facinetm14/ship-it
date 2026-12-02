@@ -1,0 +1,15 @@
+{
+  "name": "facinetm14",
+  "owner": {
+    "name": "facinetm14"
+  },
+  "plugins": [
+    {
+      "name": "ship-it",
+      "source": "./plugins/ship-it"
+    }
+  ],
+  "metadata": {
+    "description": "Agent workflows for shipping approved GitHub tickets."
+  }
+}

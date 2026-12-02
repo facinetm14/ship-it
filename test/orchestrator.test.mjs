@@ -1,0 +1,830 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import path from "node:path";
+import os from "node:os";
+import fs from "node:fs";
+import { run, read, save } from "../plugins/ship-it/lib/system.mjs";
+import { install } from "../plugins/ship-it/lib/install.mjs";
+import { worker } from "../plugins/ship-it/lib/worker.mjs";
+import { acquireSlot, releaseSlot } from "../plugins/ship-it/lib/slots.mjs";
+import {
+  createRequest,
+  createResult,
+  staleReason,
+  writeResultOnce,
+} from "../plugins/ship-it/lib/envelope.mjs";
+import {
+  implementationPrompt,
+  implementationSchema,
+  reviewPrompt,
+  validationPrompt,
+} from "../plugins/ship-it/lib/policy.mjs";
+import {
+  orchestrateStart,
+  orchestrateNext,
+  orchestrateSubmit,
+  orchestrateDecide,
+  orchestrateRecheck,
+  planSpec,
+} from "../plugins/ship-it/lib/orchestrator.mjs";
+
+const ticketBody = "## Acceptance criteria\n- Output says ok";
+
+async function fixture({ checks = ["git diff --check"], files = {} } = {}) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ship-it-interactive-"));
+  const root = path.join(tmp, "project"),
+    remote = path.join(tmp, "remote");
+  await run(tmp, "git", ["init", "--bare", remote]);
+  await run(tmp, "git", ["init", "-b", "main", root]);
+  const git = (...args) => run(root, "git", args);
+  await git("config", "user.name", "Fixture");
+  await git("config", "user.email", "fixture@example.test");
+  const r = {
+    root,
+    store: path.join(root, ".git", "ship-it"),
+    config: path.join(root, ".ship-it.json"),
+  };
+  install(r);
+  save(r.config, {
+    agent: "codex",
+    hooks: { setup: [], checks, acceptance: [] },
+    generated: [],
+    ciChecks: ["test"],
+  });
+  for (const [name, content] of Object.entries(files)) {
+    const file = path.join(root, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, content);
+  }
+  await git("add", ".");
+  await git("commit", "-m", "base");
+  await git("remote", "add", "origin", remote);
+  await git("push", "origin", "main");
+  return { tmp, root, remote, git, r };
+}
+
+function hubFor(
+  r,
+  { number = 42, body = ticketBody, ciResults = ["SUCCESS"] } = {},
+) {
+  const prs = [];
+  let ready = 0,
+    ci = 0;
+  const stateFile = path.join(r.store, "runs", String(number), "state.json");
+  const currentSha = () =>
+    fs.existsSync(stateFile) ? read(stateFile).sha : undefined;
+  const hub = {
+    branch: "main",
+    list: async () => [],
+    issue: async () => ({
+      title: "Deliver output",
+      body,
+      state: "OPEN",
+    }),
+    merged: async () => true,
+    gh: async (...a) => {
+      if (a[0] !== "pr") throw Error("Unexpected gh " + a.join(" "));
+      if (a[1] === "list") return JSON.stringify(prs);
+      if (a[1] === "create") {
+        prs.push({ number: 7, url: "mock/7" });
+        return "";
+      }
+      if (a[1] === "view" && a.includes("--jq")) return "mock/7";
+      if (a[1] === "view") {
+        if (!a.includes("statusCheckRollup"))
+          return JSON.stringify({ headRefOid: currentSha(), isDraft: true });
+        const conclusion =
+          ciResults[Math.min(ci++, ciResults.length - 1)];
+        return JSON.stringify({
+          statusCheckRollup: [{ name: "test", conclusion }],
+        });
+      }
+      if (a[1] === "ready") {
+        ready++;
+        return "";
+      }
+      if (a[1] === "edit") return "";
+      throw Error("Unexpected gh " + a.join(" "));
+    },
+  };
+  return {
+    hub,
+    prs,
+    ready: () => ready,
+  };
+}
+
+const stateFile = (r, id = 42) =>
+  path.join(r.store, "runs", String(id), "state.json");
+const state = (r, id = 42) => read(stateFile(r, id));
+const swap = (r, id, value) => save(stateFile(r, id), value);
+
+function write(cwd, file, content) {
+  const target = path.join(cwd, file);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, content);
+}
+
+function cleanup(t, r, id = 42) {
+  t.after(() => {
+    try {
+      const s = state(r, id);
+      if (s.work) fs.rmSync(s.work, { recursive: true, force: true });
+    } catch {}
+    fs.rmSync(r.root.slice(0, r.root.lastIndexOf(path.sep)), {
+      recursive: true,
+      force: true,
+    });
+  });
+}
+
+test("interactive orchestration never launches a top-level agent process", () => {
+  const source = fs.readFileSync(
+    new URL("../plugins/ship-it/lib/orchestrator.mjs", import.meta.url),
+    "utf8",
+  );
+  assert.doesNotMatch(source, /child_process|spawn\(|codex exec|claude -p/);
+});
+
+test("agent prompts ask for JSON with double-quoted keys", () => {
+  assert.match(implementationSchema, /^\{"status":/);
+  assert.match(
+    implementationPrompt({
+      guidance: "",
+      brief: "",
+      stateFile: "",
+      hasCheckpoint: false,
+      hasFeedback: false,
+    }),
+    /double-quoted keys/,
+  );
+  assert.match(
+    validationPrompt({ brief: "", criteria: [] }),
+    /double-quoted keys/,
+  );
+  assert.match(
+    reviewPrompt({ guidance: "", brief: "", base: "a", sha: "b" }),
+    /\{"severity":"critical"/,
+  );
+});
+
+test("request and result envelopes reject stale work and conflicting duplicates", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "envelope-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const request = createRequest({
+    runId: "run-1",
+    ticket: "42",
+    stage: "implement",
+    candidateSha: null,
+    attempt: 1,
+    action: "implement",
+    role: "implement",
+    skill: "implement",
+    cwd: dir,
+    prompt: "do it",
+    resultSchema: "{}",
+  });
+  const payload = { status: "complete", summary: "green" };
+  const result = createResult(request, payload);
+  const current = {
+    id: "42",
+    runId: "run-1",
+    stage: "implement",
+    sha: null,
+    attempt: 1,
+  };
+  assert.equal(staleReason(current, request, result), null);
+  assert.match(
+    staleReason(current, request, { ...result, attempt: 9 }),
+    /attempt/,
+  );
+  assert.match(
+    staleReason({ ...current, stage: "review" }, request, result),
+    /stage/,
+  );
+  assert.match(
+    staleReason({ ...current, sha: "abc" }, request, result),
+    /candidate changed/,
+  );
+  assert.equal(writeResultOnce(dir, result).duplicate, false);
+  assert.equal(writeResultOnce(dir, result).duplicate, true);
+  assert.throws(
+    () =>
+      writeResultOnce(dir, {
+        ...result,
+        payload: { status: "blocked" },
+      }),
+    /Conflicting result/,
+  );
+});
+
+test("interactive ticket reaches the same repaired, reviewed PR as the unattended runner", async (t) => {
+  const { r, remote } = await fixture({
+    files: { ".agents/skills/code-review/SKILL.md": "Project-specific review guidance" },
+  });
+  const mock = hubFor(r);
+  cleanup(t, r);
+  const submit = (payload) =>
+    orchestrateSubmit(r, "42", JSON.stringify(payload), { hub: mock.hub });
+
+  let action = await orchestrateStart(r, "42", { hub: mock.hub });
+  assert.equal(action.type, "delegate");
+  assert.equal(action.request.action, "implement");
+  write(action.request.cwd, "apps/front/step1", "one");
+  action = await submit({
+    status: "more",
+    summary: "first green slice",
+    commit: "slice one",
+    files: ["apps/front/step1"],
+  });
+  assert.equal(action.type, "delegate");
+  assert.equal(action.request.action, "implement");
+  assert.equal(action.stage, "implement");
+
+  write(action.request.cwd, "apps/front/output", "wrong");
+  action = await submit({
+    status: "complete",
+    summary: "green behavior",
+    commit: "slice two",
+    files: ["apps/front/output"],
+  });
+  assert.equal(action.request.action, "validate");
+  assert.equal(action.stage, "validate");
+
+  action = await submit([
+    { criterion: 1, status: "fail", command: "read output", observed: "wrong" },
+  ]);
+  assert.equal(action.stage, "repair");
+  assert.equal(action.repairs, 1);
+  assert.match(state(r).feedback, /wrong/);
+
+  write(action.request.cwd, "apps/front/output", "ok");
+  action = await submit({
+    status: "complete",
+    summary: "repaired behavior",
+    commit: "slice three",
+    files: ["apps/front/output"],
+  });
+  assert.equal(action.request.action, "validate");
+  action = await submit([
+    { criterion: 1, status: "pass", command: "read output", observed: "ok" },
+  ]);
+  assert.equal(action.type, "decision");
+  assert.equal(action.kind, "ui");
+  assert.ok(action.timeoutMs > 0 && action.timeoutMs <= 120000);
+
+  action = await orchestrateDecide(
+    r,
+    "42",
+    { value: "no", source: "user" },
+    { hub: mock.hub },
+  );
+  assert.equal(action.request.action, "review");
+  assert.equal(action.request.skill, "code-review");
+  assert.match(action.request.prompt, /Project-specific review guidance/);
+  assert.ok(action.request.prompt.includes(state(r).base + "..." + state(r).sha));
+  assert.equal(state(r).uiDecisionSource, "user");
+
+  action = await submit([
+    {
+      severity: "high",
+      evidence: "missing newline",
+      impact: "invalid record",
+    },
+  ]);
+  assert.equal(action.stage, "repair");
+  assert.equal(action.repairs, 2);
+
+  write(action.request.cwd, "apps/front/output", "ok\n");
+  action = await submit({
+    status: "complete",
+    summary: "final behavior",
+    commit: "slice four",
+    files: ["apps/front/output"],
+  });
+  assert.equal(action.request.action, "validate");
+  action = await submit([
+    { criterion: 1, status: "pass", command: "read output", observed: "ok" },
+  ]);
+  assert.equal(action.request.action, "review");
+  assert.equal(action.stage, "review");
+
+  action = await submit([
+    { severity: "medium", evidence: "nits", impact: "style only" },
+  ]);
+  assert.equal(action.type, "decision");
+  assert.equal(action.kind, "optional");
+  action = await orchestrateDecide(
+    r,
+    "42",
+    { value: "no", source: "user" },
+    { hub: mock.hub },
+  );
+  assert.equal(action.type, "complete");
+  const final = state(r);
+  assert.equal(final.stage, "ready");
+  assert.equal(final.repairs, 2);
+  assert.equal(final.uiDecision, "no");
+  assert.equal(final.uiDecisionSource, "user");
+  assert.equal(final.uiTestRequested, false);
+  assert.equal(final.decision, "no");
+  assert.equal(final.suggestionDecisionSource, "user");
+  assert.equal(final.addressedSuggestions.length, 1);
+  assert.equal(mock.prs.length, 1);
+  assert.equal(mock.ready(), 1);
+  assert.equal(
+    await run(remote, "git", ["rev-parse", "refs/heads/ship-it/ticket-42"]),
+    final.sha,
+  );
+  const log = await run(final.work, "git", [
+    "log",
+    "--format=%s",
+    final.base + "..HEAD",
+  ]);
+  assert.deepEqual(log.split("\n").sort(), [
+    "slice four",
+    "slice one",
+    "slice three",
+    "slice two",
+  ]);
+  const report = fs.readFileSync(
+    path.join(r.root, ".ship-it", "artifact", "implementation-report.md"),
+    "utf8",
+  );
+  assert.match(report, /Answered \*\*no\*\* by maintainer/);
+});
+
+test("captured hook failures reach repair and stop at the repair limit", async (t) => {
+  const { r } = await fixture({
+    checks: ["node scripts/fail.mjs"],
+    files: {
+      "scripts/fail.mjs": 'import { writeSync } from "node:fs"; writeSync(2, "boom\\n"); process.exitCode = 1;\n',
+    },
+  });
+  const mock = hubFor(r);
+  cleanup(t, r);
+  const submit = (payload) =>
+    orchestrateSubmit(r, "42", JSON.stringify(payload), { hub: mock.hub });
+
+  let action = await orchestrateStart(r, "42", { hub: mock.hub });
+  write(action.request.cwd, "lib/output", "ok");
+  action = await submit({
+    status: "complete",
+    summary: "green behavior",
+    commit: "slice",
+    files: ["lib/output"],
+  });
+  assert.equal(action.type, "delegate");
+  assert.equal(action.stage, "repair");
+  assert.equal(action.repairs, 1);
+  assert.match(state(r).feedback, /boom/);
+  assert.match(
+    fs.readFileSync(path.join(r.store, "runs", "42", "checks.log"), "utf8"),
+    /boom/,
+  );
+
+  for (let repairs = 1; repairs <= 3; repairs++) {
+    action = await submit({
+      status: "complete",
+      summary: "retry repair",
+    });
+    if (repairs < 3) {
+      assert.equal(action.stage, "repair");
+      assert.equal(action.repairs, repairs + 1);
+    }
+  }
+  assert.equal(action.type, "blocked");
+  assert.match(action.reason, /Repair limit reached/);
+  assert.equal(state(r).repairs, 4);
+});
+
+test("three interactive slots are shared and released immediately", (t) => {
+  const store = fs.mkdtempSync(path.join(os.tmpdir(), "interactive-slots-"));
+  t.after(() => fs.rmSync(store, { recursive: true, force: true }));
+  const r = { store };
+  const slots = ["1", "2", "3"].map((id) => acquireSlot(r, id));
+  assert.deepEqual(slots, [0, 1, 2]);
+  assert.equal(acquireSlot(r, "4"), null);
+  releaseSlot(r, "1");
+  assert.equal(acquireSlot(r, "4"), 0);
+  releaseSlot(r, "1");
+  releaseSlot(r, "2");
+  releaseSlot(r, "3");
+  releaseSlot(r, "4");
+});
+
+test("configured hooks run once at each workflow boundary", async (t) => {
+  const { r } = await fixture({
+    checks: ["node scripts/hook.mjs checks"],
+    files: {
+      "scripts/hook.mjs":
+        'import fs from "node:fs";\nfs.appendFileSync(process.env.SHIP_IT_DATA + "/hook-log", process.argv[2] + "\\n");\n',
+    },
+  });
+  save(r.config, {
+    ...read(r.config),
+    hooks: {
+      setup: ["node scripts/hook.mjs setup"],
+      checks: ["node scripts/hook.mjs checks"],
+      acceptance: ["node scripts/hook.mjs acceptance"],
+    },
+  });
+  const mock = hubFor(r);
+  cleanup(t, r);
+  let action = await orchestrateStart(r, "42", { hub: mock.hub });
+  write(action.request.cwd, "lib/output", "ok");
+  action = await orchestrateSubmit(
+    r,
+    "42",
+    JSON.stringify({
+      status: "complete",
+      summary: "green behavior",
+      commit: "slice",
+      files: ["lib/output"],
+    }),
+    { hub: mock.hub },
+  );
+  assert.equal(action.request.action, "validate");
+  assert.deepEqual(
+    fs
+      .readFileSync(
+        path.join(r.store, "runs", "42", "data", "hook-log"),
+        "utf8",
+      )
+      .trim()
+      .split("\n"),
+    ["setup", "checks", "setup", "acceptance"],
+  );
+});
+
+test("CI failure returns to repair before the PR becomes ready", async (t) => {
+  const { r } = await fixture();
+  const mock = hubFor(r, { ciResults: ["FAILURE", "SUCCESS"] });
+  cleanup(t, r);
+  const submit = (payload) =>
+    orchestrateSubmit(r, "42", JSON.stringify(payload), { hub: mock.hub });
+
+  let action = await orchestrateStart(r, "42", { hub: mock.hub });
+  write(action.request.cwd, "lib/output", "ok");
+  action = await submit({
+    status: "complete",
+    summary: "green behavior",
+    commit: "slice",
+    files: ["lib/output"],
+  });
+  action = await submit([
+    { criterion: 1, status: "pass", command: "read output", observed: "ok" },
+  ]);
+  action = await submit([]);
+  assert.equal(action.type, "delegate");
+  assert.equal(action.stage, "repair");
+  assert.equal(action.repairs, 1);
+  assert.match(state(r).feedback, /CI failure/);
+
+  action = await submit({
+    status: "complete",
+    summary: "repaired after CI",
+  });
+  action = await submit([
+    { criterion: 1, status: "pass", command: "read output", observed: "ok" },
+  ]);
+  action = await submit([]);
+  assert.equal(action.type, "complete");
+  assert.equal(state(r).repairs, 1);
+  assert.equal(mock.ready(), 1);
+});
+
+test("restart reissues a pending request, applies a written result, and records timeout", async (t) => {
+  const { r } = await fixture();
+  const mock = hubFor(r);
+  cleanup(t, r);
+  const dir = path.join(r.store, "runs", "42");
+
+  let action = await orchestrateStart(r, "42", { hub: mock.hub });
+  const implementRequest = action.request;
+  const again = await orchestrateNext(r, "42", { hub: mock.hub });
+  assert.equal(again.request.requestId, implementRequest.requestId);
+  assert.equal(again.request.attempt, implementRequest.attempt);
+
+  write(implementRequest.cwd, "apps/front/output", "ok");
+  const implementResult = createResult(implementRequest, {
+    status: "complete",
+    summary: "green behavior",
+    commit: "slice",
+    files: ["apps/front/output"],
+  });
+  writeResultOnce(dir, implementResult);
+  action = await orchestrateNext(r, "42", { hub: mock.hub });
+  assert.equal(action.request.action, "validate");
+
+  const validateRequest = action.request;
+  writeResultOnce(
+    dir,
+    createResult(validateRequest, [
+      { criterion: 1, status: "pass", command: "read output", observed: "ok" },
+    ]),
+  );
+  action = await orchestrateNext(r, "42", { hub: mock.hub });
+  assert.equal(action.type, "decision");
+  assert.equal(action.kind, "ui");
+
+  const pending = state(r);
+  save(stateFile(r, 42), { ...pending, deadline: Date.now() - 1 });
+  action = await orchestrateNext(r, "42", { hub: mock.hub });
+  assert.equal(action.request.action, "review");
+  assert.equal(state(r).uiDecision, "no");
+  assert.equal(state(r).uiDecisionSource, "timeout");
+
+  const reviewRequest = action.request;
+  swap(r, 42, { ...state(r), sha: "0".repeat(40) });
+  await assert.rejects(
+    orchestrateSubmit(
+      r,
+      "42",
+      JSON.stringify(createResult(reviewRequest, [])),
+      { hub: mock.hub },
+    ),
+    /Stale agent result: candidate changed/,
+  );
+  swap(r, 42, { ...state(r), sha: reviewRequest.candidateSha, error: null });
+  writeResultOnce(dir, createResult(reviewRequest, []));
+  action = await orchestrateNext(r, "42", { hub: mock.hub });
+  assert.equal(action.type, "complete");
+  const report = fs.readFileSync(
+    path.join(r.root, ".ship-it", "artifact", "implementation-report.md"),
+    "utf8",
+  );
+  assert.match(report, /No response within 2 minutes; treated as no/);
+});
+
+test("restart does not repeat a completed hook", async (t) => {
+  const { r } = await fixture({
+    checks: ["node scripts/count.mjs"],
+    files: {
+      "scripts/count.mjs":
+        'import fs from "node:fs";\nfs.appendFileSync(process.env.SHIP_IT_DATA + "/hook-count", "x");\n',
+    },
+  });
+  const mock = hubFor(r);
+  cleanup(t, r);
+  let action = await orchestrateStart(r, "42", { hub: mock.hub });
+  write(action.request.cwd, "lib/output", "ok");
+  action = await orchestrateSubmit(
+    r,
+    "42",
+    JSON.stringify({
+      status: "complete",
+      summary: "green behavior",
+      commit: "slice",
+      files: ["lib/output"],
+    }),
+    { hub: mock.hub },
+  );
+  assert.equal(action.request.action, "validate");
+  const count = path.join(r.store, "runs", "42", "data", "hook-count");
+  assert.equal(fs.readFileSync(count, "utf8"), "x");
+
+  swap(r, 42, {
+    ...state(r),
+    stage: "checks",
+    pendingRequest: null,
+  });
+  action = await orchestrateNext(r, "42", { hub: mock.hub });
+  assert.equal(action.request.action, "validate");
+  assert.equal(fs.readFileSync(count, "utf8"), "x");
+});
+
+test("interactive and unattended runs produce equivalent ticket state", async (t) => {
+  const interactive = await fixture();
+  const unattended = await fixture();
+  cleanup(t, interactive.r);
+  cleanup(t, unattended.r);
+  const interactiveHub = hubFor(interactive.r);
+  const unattendedHub = hubFor(unattended.r);
+
+  let action = await orchestrateStart(interactive.r, "42", {
+    hub: interactiveHub.hub,
+  });
+  write(action.request.cwd, "lib/output", "ok");
+  await orchestrateSubmit(
+    interactive.r,
+    "42",
+    JSON.stringify({
+      status: "complete",
+      summary: "Green behavior",
+      commit: "slice",
+      files: ["lib/output"],
+    }),
+    { hub: interactiveHub.hub },
+  );
+  await orchestrateSubmit(
+    interactive.r,
+    "42",
+    JSON.stringify([
+      { criterion: 1, status: "pass", command: "read output", observed: "ok" },
+    ]),
+    { hub: interactiveHub.hub },
+  );
+  action = await orchestrateSubmit(interactive.r, "42", "[]", {
+    hub: interactiveHub.hub,
+  });
+  assert.equal(action.type, "complete");
+
+  let sha;
+  await worker(unattended.r, "42", {
+    hub: unattendedHub.hub,
+    waitDecision: async () => "no",
+    invoke: async ({ role, cwd }) => {
+      if (role === "implement") {
+        write(cwd, "lib/output", "ok");
+        sha = cwd;
+        return JSON.stringify({
+          status: "complete",
+          summary: "Green behavior",
+          commit: "slice",
+          files: ["lib/output"],
+        });
+      }
+      if (role === "validate")
+        return JSON.stringify([
+          {
+            criterion: 1,
+            status: "pass",
+            command: "read output",
+            observed: "ok",
+          },
+        ]);
+      return "[]";
+    },
+  });
+  assert.ok(sha);
+
+  const pick = (s) => ({
+    stage: s.stage,
+    repairs: s.repairs,
+    uiDecision: s.uiDecision ?? null,
+    uiDecisionSource: s.uiDecisionSource ?? null,
+    uiTestRequested: s.uiTestRequested ?? false,
+    validation: s.validation,
+    review: s.review,
+    decision: s.decision ?? null,
+    implementation: s.implementation,
+  });
+  const interactiveState = state(interactive.r);
+  const unattendedState = state(unattended.r);
+  assert.deepEqual(pick(interactiveState), pick(unattendedState));
+  assert.equal(interactiveHub.ready(), 1);
+  assert.equal(unattendedHub.ready(), 1);
+  const report = (r, s) =>
+    fs
+      .readFileSync(path.join(r.root, ".ship-it", "artifact", "implementation-report.md"), "utf8")
+      .replace(/^Updated: .*$/m, "Updated: SAME")
+      .replaceAll(s.sha, "SHA")
+      .replaceAll(s.base, "BASE");
+  assert.equal(
+    report(interactive.r, interactiveState),
+    report(unattended.r, unattendedState),
+  );
+});
+
+test("recheck resumes a resolved repair-limit run from the committed candidate", async (t) => {
+  const { r } = await fixture({
+    checks: ["node scripts/check.mjs"],
+    files: {
+      "scripts/check.mjs":
+        'import fs from "node:fs";\nif (fs.readFileSync("lib/output", "utf8").trim() !== "good") {\n  console.error("bad output");\n  process.exit(1);\n}\n',
+    },
+  });
+  const mock = hubFor(r);
+  cleanup(t, r);
+  const submit = (payload) =>
+    orchestrateSubmit(r, "42", JSON.stringify(payload), { hub: mock.hub });
+
+  let action = await orchestrateStart(r, "42", { hub: mock.hub });
+  write(action.request.cwd, "lib/output", "bad");
+  action = await submit({
+    status: "complete",
+    summary: "green behavior",
+    commit: "slice",
+    files: ["lib/output"],
+  });
+  for (let repairs = 1; repairs <= 3; repairs++) {
+    assert.equal(action.stage, "repair");
+    action = await submit({
+      status: "complete",
+      summary: "retry repair",
+    });
+  }
+  assert.equal(action.type, "blocked");
+  assert.match(action.reason, /Repair limit reached/);
+
+  const work = state(r).work;
+  fs.writeFileSync(path.join(work, "lib/output"), "good\n");
+  await run(work, "git", ["add", "lib/output"]);
+  await run(work, "git", ["commit", "-m", "human repair"]);
+
+  action = await orchestrateRecheck(r, "42", { hub: mock.hub });
+  assert.equal(action.request.action, "validate");
+  assert.equal(state(r).stage, "validate");
+  assert.equal(state(r).repairs, 0);
+
+  action = await submit([
+    { criterion: 1, status: "pass", command: "read output", observed: "good" },
+  ]);
+  assert.equal(action.request.action, "review");
+  action = await submit([]);
+  assert.equal(action.type, "complete");
+  assert.equal(state(r).stage, "ready");
+  assert.equal(mock.ready(), 1);
+});
+
+test("a prior yes re-runs UI testing for the repaired candidate without re-prompting", async (t) => {
+  const { r } = await fixture();
+  const mock = hubFor(r);
+  cleanup(t, r);
+  const submit = (payload) =>
+    orchestrateSubmit(r, "42", JSON.stringify(payload), { hub: mock.hub });
+
+  let action = await orchestrateStart(r, "42", { hub: mock.hub });
+  write(action.request.cwd, "apps/front/output", "v1");
+  action = await submit({
+    status: "complete",
+    summary: "green behavior",
+    commit: "slice one",
+    files: ["apps/front/output"],
+  });
+  assert.equal(action.request.action, "validate");
+  action = await submit([
+    { criterion: 1, status: "pass", command: "read output", observed: "v1" },
+  ]);
+  assert.equal(action.type, "decision");
+  assert.equal(action.kind, "ui");
+
+  action = await orchestrateDecide(
+    r,
+    "42",
+    { value: "yes", source: "user" },
+    { hub: mock.hub },
+  );
+  assert.equal(action.request.action, "ui-test");
+  action = await submit([
+    { criterion: 1, status: "fail", command: "browser", observed: "v1" },
+  ]);
+  assert.equal(action.stage, "repair");
+  assert.equal(action.repairs, 1);
+
+  write(action.request.cwd, "apps/front/output", "v2");
+  action = await submit({
+    status: "complete",
+    summary: "repaired behavior",
+    commit: "slice two",
+    files: ["apps/front/output"],
+  });
+  action = await submit([
+    { criterion: 1, status: "pass", command: "read output", observed: "v2" },
+  ]);
+  assert.equal(action.request.action, "ui-test");
+  assert.equal(action.stage, "ui-test");
+
+  action = await submit([
+    { criterion: 1, status: "pass", command: "browser", observed: "v2" },
+  ]);
+  assert.equal(action.request.action, "review");
+  action = await submit([]);
+  assert.equal(action.type, "complete");
+  const final = state(r);
+  assert.equal(final.uiDecision, "yes");
+  assert.equal(final.uiDecisionSource, "user");
+  assert.equal(final.uiTestRequested, true);
+  assert.equal(final.uiValidation[0].status, "pass");
+  assert.match(
+    fs.readFileSync(path.join(r.root, ".ship-it", "artifact", "implementation-report.md"), "utf8"),
+    /Answered \*\*yes\*\* by maintainer/,
+  );
+});
+
+test("plan-spec lists runnable and merge-blocked children within three slots", async (t) => {
+  const store = fs.mkdtempSync(path.join(os.tmpdir(), "plan-spec-"));
+  t.after(() => fs.rmSync(store, { recursive: true, force: true }));
+  const children = { 1: [11, 12], 2: [21] };
+  let merged = false;
+  const hub = {
+    list: async (p) => {
+      const [, id, kind] = p.split("/");
+      return kind === "sub_issues"
+        ? children[id].map((number) => ({ number, state: "open" }))
+        : id === "12"
+          ? [{ number: 11 }]
+          : [];
+    },
+    merged: async () => merged,
+    issue: async () => ({ body: "" }),
+  };
+  const r = { store };
+  let result = await planSpec(r, ["1", "2"], 3, { hub });
+  assert.deepEqual(result.runnable.sort(), ["11", "21"]);
+  assert.equal(result.tickets.find((x) => x.ticket === "12").status, "waiting-merge");
+  merged = true;
+  result = await planSpec(r, ["1", "2"], 3, { hub });
+  assert.ok(result.runnable.includes("12"));
+});
