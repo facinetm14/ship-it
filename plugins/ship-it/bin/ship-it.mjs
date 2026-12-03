@@ -6,8 +6,10 @@ import { spawn } from "node:child_process";
 import { read, save, repo, run, ticketId, lock } from "../lib/system.mjs";
 import { schedule } from "../lib/schedule.mjs";
 import { answer } from "../lib/decision.mjs";
-import { implementationReport, writeReport } from "../lib/report.mjs";
+import { writeReport } from "../lib/report.mjs";
+import { orchestratorMetrics, ticketMetrics } from "../lib/metrics.mjs";
 import { install } from "../lib/install.mjs";
+import { selectSpecs } from "../lib/policy.mjs";
 import { publish, github } from "../lib/github.mjs";
 import { worker, claim, runDir } from "../lib/worker.mjs";
 import {
@@ -19,11 +21,23 @@ import {
   orchestrateRelease,
   orchestrateRecheck,
   orchestrateStatus,
+  orchestratePreflight,
+  orchestrateTrack,
+  compactAction,
   planSpec,
 } from "../lib/orchestrator.mjs";
 
 const [command, ...args] = process.argv.slice(2);
 const self = fileURLToPath(import.meta.url);
+function specArguments(values) {
+  const index = values.indexOf("--jobs");
+  if (index < 0) return values;
+  // Previously installed skills may still pass the original default.
+  if (index !== values.length - 2 || values[index + 1] !== "3")
+    throw Error("Spec runs use three fixed ticket slots. Omit --jobs.");
+  return values.slice(0, index);
+}
+
 function background(r, label, params) {
   const logs = path.join(r.store, "logs");
   fs.mkdirSync(logs, { recursive: true });
@@ -109,40 +123,59 @@ async function execute(r, id, recheck) {
 async function main() {
   if (!command || ["--help", "help", "-h"].includes(command)) {
     console.log(
-      "ship-it init [--agent <name>] [skill...] | orchestrate start|next|ci|status|release|recheck <ticket> | orchestrate submit <ticket> <result.json> | orchestrate decide <ticket> yes|no [--timeout] | orchestrate plan-spec <spec...> [--jobs 1..3] | run <ticket> | resume <ticket> [--recheck] | wait <ticket> | wait-spec <spec...> | status | decide <ticket> yes|no | tickets <parent> <graph.json> | run-spec <spec...> [--jobs 1..3]",
+      "ship-it init [--agent <name>] [skill...] | orchestrate preflight|start|next|ci|status|release|recheck <ticket> | orchestrate submit <ticket> <result.json> [--codex-thread <id>] | orchestrate decide <ticket> yes|no [--timeout] | orchestrate plan-spec <spec...> | run <ticket> | resume <ticket> [--recheck] | wait <ticket> | wait-spec <spec...> | status | decide <ticket> yes|no | tickets <parent> <graph.json> | run-spec <spec...>\nSpec runs accept the first three specs. Add --compact after the ticket arguments to write delegation prompts to disk and print a reference.",
     );
+    console.log("Metrics: orchestrate track <ticket> <request-id> codex|claude <agent-id> | orchestrate submit <ticket> <result.json> --agent-thread <agent-id> | metrics ticket <ticket> | metrics begin <label> codex|claude <session-id> | metrics finish|show <label>");
     return;
   }
   const r = await repo();
+  if (command === "metrics") {
+    const [action, label, engine, threadId] = args;
+    if (!["ticket", "begin", "finish", "show"].includes(action)) throw Error("Unknown metrics command");
+    const activeSession = engine === "codex" ? process.env.CODEX_THREAD_ID : process.env.CLAUDE_CODE_SESSION_ID;
+    const metrics = action === "ticket" ? await ticketMetrics(r, ticketId(label)) :
+      await orchestratorMetrics(r, action, label, engine, threadId ?? activeSession);
+    console.log(JSON.stringify(metrics, null, 2));
+    return;
+  }
   if (command === "orchestrate") {
     const [sub, ...rest] = args;
-    const json = (value) =>
-      process.stdout.write(JSON.stringify(value, null, 2) + "\n");
+    const json = (value) => process.stdout.write(
+      JSON.stringify(rest.includes("--compact") ? compactAction(r, value) : value, null, 2) + "\n",
+    );
     if (sub === "plan-spec") {
-      const at = rest.indexOf("--jobs"),
-        jobs = at < 0 ? 3 : Number(rest[at + 1]);
-      const ids = (at < 0 ? rest : rest.slice(0, at)).map(ticketId);
-      if (!ids.length || ids.length > 3 || (at >= 0 && rest.length !== at + 2))
-        throw Error("Use orchestrate plan-spec <1–3 spec numbers> [--jobs 1..3]");
-      return json(await planSpec(r, ids, jobs));
+      return json(await planSpec(r, specArguments(rest)));
     }
     if (
-      !["start", "next", "ci", "submit", "decide", "status", "release", "recheck"].includes(
+      !["preflight", "start", "next", "ci", "submit", "track", "decide", "status", "release", "recheck"].includes(
         sub,
       )
     )
       throw Error("Unknown orchestrate command " + (sub || ""));
     const id = ticketId(rest[0]);
-    const options = { waitCi: rest.includes("--wait-ci") };
+    const options = {
+      waitCi: rest.includes("--wait-ci"),
+      onProgress: (message) => console.error(message),
+    };
+    if (sub === "preflight") return json(orchestratePreflight(r, id));
     if (sub === "start") return json(await orchestrateStart(r, id, options));
     if (sub === "next") return json(await orchestrateNext(r, id, options));
     if (sub === "ci") return json(await orchestrateCi(r, id, options));
     if (sub === "status") return json(await orchestrateStatus(r, id));
     if (sub === "release") return json(await orchestrateRelease(r, id));
     if (sub === "recheck") return json(await orchestrateRecheck(r, id, options));
+    if (sub === "track") return json(await orchestrateTrack(r, id, rest[1], rest[2], rest[3]));
     if (sub === "submit") {
-      if (!rest[1])
-        throw Error("Use orchestrate submit <ticket> <result.json>");
+      const threadOption = rest.indexOf("--codex-thread", 2);
+      if (!rest[1] || rest[1].startsWith("--"))
+        throw Error("Use orchestrate submit <ticket> <result.json> [--codex-thread <id>]");
+      if (threadOption >= 0 && (!rest[threadOption + 1] || rest[threadOption + 1].startsWith("--")))
+        throw Error("Expected a thread ID after --codex-thread");
+      if (threadOption >= 0) options.codexThread = rest[threadOption + 1];
+      const agentOption = rest.indexOf("--agent-thread", 2);
+      if (agentOption >= 0 && (!rest[agentOption + 1] || rest[agentOption + 1].startsWith("--")))
+        throw Error("Expected an agent ID after --agent-thread");
+      if (agentOption >= 0) options.agentThread = rest[agentOption + 1];
       const raw =
         rest[1] === "-"
           ? fs.readFileSync(0, "utf8")
@@ -199,9 +232,8 @@ async function main() {
     return;
   }
   if (["wait", "wait-spec"].includes(command)) {
-    const ids = args.map(ticketId);
-    if (!ids.length || (command === "wait" && ids.length !== 1) || ids.length > 3)
-      throw Error(command === "wait" ? "Use wait <ticket>" : "Use wait-spec <1–3 spec numbers>");
+    if (command === "wait" && args.length !== 1) throw Error("Use wait <ticket>");
+    const ids = command === "wait" ? args.map(ticketId) : selectSpecs(args).specs;
     const label = command === "wait" ? "ticket-" + ids[0] : "spec-" + ids.join("-");
     const marker = path.join(r.store, "background", label + ".json");
     if (!fs.existsSync(marker)) throw Error("No background run found for " + label);
@@ -215,29 +247,22 @@ async function main() {
       await new Promise((resolve) => setTimeout(resolve, 1000));
     }
     fs.rmSync(marker, { force: true });
-    const report = implementationReport(r);
-    if (!fs.existsSync(report) && fs.existsSync(path.join(r.store, "runs")))
-      await writeReport(r);
-    if (fs.existsSync(report)) process.stdout.write(fs.readFileSync(report, "utf8"));
+    const runs = path.join(r.store, "runs");
+    const tickets = command === "wait"
+      ? ids
+      : fs.existsSync(runs) ? fs.readdirSync(runs).filter((id) => /^[1-9]\d*$/.test(id)) : [];
+    const reports = (await Promise.all(tickets.map((id) => writeReport(r, id)))).filter(Boolean);
+    if (reports.length)
+      process.stdout.write(reports.map((file) => fs.readFileSync(file, "utf8")).join("\n"));
     else console.log("Run ended without an implementation report.");
     return;
   }
   if (command === "run-spec" || command === "_schedule") {
-    const at = args.indexOf("--jobs"),
-      jobs = at < 0 ? 3 : Number(args[at + 1]);
-    const ids = (at < 0 ? args : args.slice(0, at)).map(ticketId);
-    if (
-      !ids.length ||
-      ids.length > 3 ||
-      !Number.isInteger(jobs) ||
-      jobs < 1 ||
-      jobs > 3 ||
-      (at >= 0 && args.length !== at + 2)
-    )
-      throw Error("Use 1–3 spec numbers and --jobs 1..3");
-    if (command === "_schedule") return schedule(r, ids, jobs);
+    const { specs, notice } = selectSpecs(specArguments(args));
+    if (notice) console.error(notice);
+    if (command === "_schedule") return schedule(r, specs);
     await prepare(r);
-    return background(r, "spec-" + ids.join("-"), ["_schedule", ...args]);
+    return background(r, "spec-" + specs.join("-"), ["_schedule", ...specs]);
   }
   const id = ticketId(args[0]);
   if (command === "tickets") {

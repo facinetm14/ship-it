@@ -30,6 +30,10 @@ export function ciResult(checks, names) {
     return "passed";
   return "pending";
 }
+
+const conventionalSubject =
+  /^((?:build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(?:\([^()\r\n]+\))?!?):\s+(\S.*)$/;
+
 export async function publishCandidate({
   s,
   git,
@@ -41,6 +45,20 @@ export async function publishCandidate({
   id,
   issue,
 }) {
+  const ticket = "#" + id + " ";
+  const title = issue.title.trim();
+  const ticketTitle = title.startsWith(ticket) ? title.slice(ticket.length) : title;
+  const conventional = ticketTitle.match(conventionalSubject);
+  let header = conventional?.[1];
+  if (!header) {
+    const subjects = await git("log", "--reverse", "--format=%s", s.base + "..HEAD");
+    header = subjects
+      .split("\n")
+      .map((subject) => subject.match(conventionalSubject)?.[1])
+      .find(Boolean);
+  }
+  const subject = conventional?.[2] ?? ticketTitle;
+  const prTitle = (header ?? "feat") + ": " + (subject.startsWith(ticket) ? subject : ticket + subject);
   const size = diffSize(
     await git("diff", "--numstat", "-z", "--no-renames", s.base + "...HEAD"),
     cfg.generated || [],
@@ -87,7 +105,7 @@ export async function publishCandidate({
   const bodyFile = path.join(dir, "pr.md");
   fs.writeFileSync(bodyFile, body);
   if (prs.length)
-    await hub.gh("pr", "edit", String(prs[0].number), "--body-file", bodyFile);
+    await hub.gh("pr", "edit", String(prs[0].number), "--title", prTitle, "--body-file", bodyFile);
   else
     await hub.gh(
       "pr",
@@ -98,7 +116,7 @@ export async function publishCandidate({
       "--head",
       branch,
       "--title",
-      issue.title,
+      prTitle,
       "--body-file",
       bodyFile,
     );

@@ -1,63 +1,46 @@
 # Ship It
 
-Install Ship It once for your agent, then run **`/ship-it init`** in Claude Code or OpenCode with the shortcut below, or **`$ship-it init`** in Codex from the root of each Git project. Git and Node.js 22.13+ are required. The plugin includes its helper.
+Ship It takes approved GitHub tickets and specs through implementation, independent validation, review, and CI. It runs up to three independent tickets in isolated Git worktrees.
 
-## Codex
+## Install
+
+Requires Git, Node.js 22.13+, and an authenticated GitHub CLI (`gh auth login`).
+
+### Codex
 
 ```sh
 codex plugin marketplace add https://github.com/facinetm14/ship-it.git
 codex plugin add ship-it@facinetm14
 ```
 
-Open Codex in the target project and type `$ship-it init`.
+Update with `codex plugin marketplace upgrade facinetm14`.
 
-## Claude Code
+### Claude Code
 
 ```sh
 claude plugin marketplace add https://github.com/facinetm14/ship-it.git
 claude plugin install ship-it@facinetm14
 ```
 
-Register the short command once in your personal Claude Code configuration. It forwards arguments to the installed plugin, including in a fresh project:
+### OpenCode
 
-```sh
-commands="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/commands"
-mkdir -p "$commands"
-(set -C; printf '%s\n' 'Invoke the ship-it:ship-it skill with these arguments: $ARGUMENTS' > "$commands/ship-it.md")
-```
+Clone the Ship It repository. [Repository](https://github.com/facinetm14/ship-it.git)
 
-Open Claude Code and run `/ship-it init`. The plugin's qualified command is `/ship-it:ship-it init`.
+## Usage
 
-## OpenCode and other skill-based agents
+1. **Initialize the target repo.**
 
-Clone the distribution to a persistent location. For OpenCode, register the shared entry in its global skills directory. The following commands target a POSIX shell:
+   - Codex — `$ship-it init`
+   - Claude Code — `/ship-it:ship-it init`
+   - OpenCode — run `node /path/to/ship-it/plugins/ship-it/bin/ship-it.mjs init --agent opencode` from the target repo.
+2. **Configure project checks.** Review the hooks in `.ship-it.json`. Rerun init after updating Ship It.
+3. **Launch from the agent in that repo.**
 
-```sh
-git clone https://github.com/facinetm14/ship-it.git "$HOME/.local/share/ship-it"
-mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills"
-ln -s "$HOME/.local/share/ship-it/plugins/ship-it/skills/ship-it" "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills/ship-it"
-```
+   - **Ticket** — Add an `Acceptance criteria` heading and bullet list to the approved GitHub issue, then ask `Ship ticket #42`.
+   - **Spec** — Link the implementation tickets as GitHub sub-issues, then ask `Ship spec #12` or `Ship spec #12 and #13`. Ship It runs the first three specs and tells you which additional specs it ignored.
 
-For the short command, register this OpenCode prompt once:
-
-```sh
-commands="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/commands"
-mkdir -p "$commands"
-(set -C; printf '%s\n' 'Load the ship-it skill and follow it with these arguments: $ARGUMENTS' > "$commands/ship-it.md")
-```
-
-Open OpenCode in the target project and type `/ship-it init`. For another agent, register the same skill directory in its discovery path. Interactive delivery requires a host that can delegate tasks and return their results. [OpenCode skill discovery](https://opencode.ai/docs/skills/)
-
-## Project setup
-
-Review the hooks in `.ship-it.json`. Commit that file, the agent skill entries and the new `.gitignore` rule. Each checkout initializes its own ignored `.ship-it/` directory, which holds the helper launcher, the skill catalog and generated reports. Keep shared overrides in `.agents/skills/<name>/` (Claude uses `.claude/skills/`). Reinitialization preserves existing skills and hook settings. For setup from a shell use `node /path/to/plugins/ship-it/bin/ship-it.mjs init --agent opencode`.
-
-## Delivery
-
-Sign in to GitHub CLI, configure the project checks, then ask your agent to `Ship ticket 42` or `Ship spec 12 and 13 with --jobs 3`. The current session dispatches independent agents for implementation, validation and review. Ship It tracks worktrees, checkpoints, human decisions, PRs and CI. The implementation report is written to `.ship-it/artifact/implementation-report.md`.
+## Workflow
 
 ![Ship It workflow](docs/workflow.svg)
 
-For diagnostics and scripts, run `node .ship-it/cli.mjs orchestrate status 42` or `node .ship-it/cli.mjs --help` from the primary checkout. The unattended `run` and `run-spec` commands launch the configured Codex or Claude CLI. Other hosts drive the interactive `orchestrate` commands.
-
-Run the repository tests with `node --test test/*.test.mjs`.
+Ship It marks the PR ready after CI passes. A human merges it. Ticket reports are saved in `.ship-it/artifact/`.

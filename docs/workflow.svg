@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="760" height="210" viewBox="0 0 760 210" role="img" aria-labelledby="title description">
   <title id="title">Ship It workflow</title>
-  <desc id="description">Approve a spec, create tickets, implement up to three in parallel, validate and review, then open pull requests for human merge. Changed UI asks for a yes or no test decision; no response after two minutes is recorded as no. High findings return to implementation.</desc>
+  <desc id="description">Start with an approved ticket or a spec with linked tickets. Implement up to three ready tickets in parallel, validate and review, then open pull requests and wait for CI. A human merge releases dependent tickets. High findings return to implementation.</desc>
   <defs>
     <marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">
       <path d="M0 0 8 4 0 8Z" fill="#64748b"/>
@@ -19,23 +19,24 @@
   </defs>
   <rect x="0" y="0" width="760" height="210" rx="16" fill="#191d24"/>
   <rect x="10" y="28" width="132" height="48" rx="12" class="node"/>
-  <text x="76" y="57" text-anchor="middle" class="title">Approved spec</text>
+  <text x="76" y="57" text-anchor="middle" class="title">Ticket or spec</text>
   <path d="M142 52h24" class="main"/>
   <rect x="170" y="28" width="125" height="48" rx="12" class="node"/>
-  <text x="232" y="57" text-anchor="middle" class="title">Linked tickets</text>
+  <text x="232" y="57" text-anchor="middle" class="title">Ready tickets</text>
   <path d="M295 52h24" class="main"/>
   <rect x="323" y="20" width="150" height="64" rx="12" class="node"/>
   <text x="398" y="47" text-anchor="middle" class="title">Up to 3 in parallel</text>
   <text x="398" y="68" text-anchor="middle" class="note">TDD · local checks</text>
   <path d="M473 52h24" class="main"/>
   <rect x="501" y="28" width="112" height="48" rx="12" class="node"/>
-  <text x="557" y="57" text-anchor="middle" class="title">Review</text>
+  <text x="557" y="50" text-anchor="middle" class="title">Review</text>
+  <text x="557" y="67" text-anchor="middle" class="note">Acceptance</text>
   <path d="M613 52h24" class="main"/>
   <rect x="641" y="28" width="109" height="48" rx="12" class="node"/>
-  <text x="695" y="57" text-anchor="middle" class="title">PR · merge</text>
+  <text x="695" y="57" text-anchor="middle" class="title">PR · CI</text>
 
   <path d="M557 76 C557 137 398 137 398 85" class="loop"/>
   <text x="478" y="150" text-anchor="middle" class="note">High finding → fix → re-review</text>
   <text x="10" y="178" class="note">UI changed: yes/no browser test · no answer in 2 min = no (recorded in report)</text>
-  <text x="10" y="199" class="note">Merge releases dependent tickets · main agent receives implementation-report.md at completion</text>
+  <text x="10" y="199" class="note">Human merge releases dependent tickets · reports in .ship-it/artifact/</text>
 </svg>

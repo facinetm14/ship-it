@@ -7,12 +7,15 @@ import path from "node:path";
 import { run, read, save, sleep, lock } from "./system.mjs";
 import { github, hasChildren, prerequisites } from "./github.mjs";
 import { agent, acceptance, validation, findings, report } from "./agents.mjs";
-import { guidance as skillGuidance, provisionWorktree, reviewGuidance } from "./install.mjs";
+import { guidance as skillGuidance, provisionWorktree, implementationGuidance, reviewGuidance } from "./install.mjs";
+import { recordUsage, usageFor } from "./usage.mjs";
 import { writeReport } from "./report.mjs";
 import {
   REPAIR_LIMIT,
   decisionDeadline,
+  implementationContext,
   implementationPrompt,
+  sliceCheckpoint,
   normalizeDecision,
   repairExhausted,
   reviewPolicy,
@@ -33,14 +36,16 @@ export async function worker(
     file = path.join(dir, "state.json");
   fs.mkdirSync(dir, { recursive: true });
   const prior = fs.existsSync(file) ? read(file) : {};
-  const s = { id, stage: "start", repairs: 0, ...prior };
+  const s = { id, stage: "start", repairs: 0, runId: id + "-" + randomUUID(), startedAt: new Date().toISOString(), ...prior };
   const mark = async (stage, extra = {}) => {
+    if (stage !== s.stage) console.error(`#${id} ${s.stage} → ${stage}`);
     Object.assign(s, { stage, error: null }, extra);
+    if (stage === "ready") s.finishedAt ??= new Date().toISOString();
     save(file, s);
-    await writeReport(repo);
+    await writeReport(repo, id);
   };
   if (s.stage === "ready") {
-    await writeReport(repo);
+    await writeReport(repo, id);
     return;
   }
   const cfg = read(repo.config);
@@ -55,8 +60,31 @@ export async function worker(
   const git = (...args) => run(work, "git", args);
   const head = () => git("rev-parse", "HEAD");
   const log = path.join(dir, "checks.log");
-  const call = (role, prompt, cwd = work) =>
-    invoke({ engine: cfg.agent, cwd, dir, env, role, prompt });
+  const call = async (role, prompt, cwd = work) => {
+    const startedAt = new Date().toISOString();
+    const entry = recordUsage(s, s.stage, { engine: cfg.agent, startedAt, outcome: "unsubmitted" }, randomUUID());
+    save(file, s);
+    let usage, telemetry, result;
+    let outcome = "failed";
+    try {
+      result = await invoke({
+        engine: cfg.agent, cwd, dir, env, role, prompt,
+        onUsage: (value, details) => { usage = value; telemetry = details; },
+      });
+      outcome = "submitted";
+      return result;
+    } finally {
+      const observed = usageFor(usage, cfg.agent, prompt, result);
+      if (telemetry?.tokens !== undefined) observed.estimate = undefined;
+      const completedAt = new Date().toISOString();
+      Object.assign(entry, observed, telemetry, {
+        outcome, completedAt,
+        durationMs: Date.parse(completedAt) - Date.parse(startedAt),
+        source: telemetry?.source ?? (observed.tokens !== undefined ? "host-result" : undefined),
+      });
+      save(file, s);
+    }
+  };
   const hooks = async (name, cwd = work) => {
     for (const cmd of cfg.hooks[name]) {
       fs.appendFileSync(
@@ -164,16 +192,14 @@ export async function worker(
           throw Error(
             "Repair limit reached. Resolve in the worktree and resume --recheck.",
           );
-        const guidance = skillGuidance(repo, cfg.agent, "implement");
+        const guidance = implementationGuidance(repo, cfg.agent);
         const previousHead = await head();
         const raw = await call(
           "implement",
           implementationPrompt({
             guidance,
             brief,
-            stateFile: file,
-            hasCheckpoint: Boolean(s.implementation),
-            hasFeedback: Boolean(s.feedback),
+            contextFile: implementationContext(dir, s),
           }),
         );
         const slice = report(raw);
@@ -204,18 +230,22 @@ export async function worker(
           if (!(await clean()))
             throw Error("Unclaimed files remain in the ticket worktree");
         }
+        const sha = await head();
+        if (sha !== previousHead) {
+          s.lastSlice = sliceCheckpoint(slice, sha, await git("log", "-1", "--format=%s", sha));
+          console.error(`#${id} committed ${sha.slice(0, 7)} · ${s.lastSlice.subject}`);
+        }
         const result = [s.implementation, slice.summary]
           .filter(Boolean)
           .join("\n");
         if (slice.status === "more") {
-          if ((await head()) === previousHead)
+          if (sha === previousHead)
             throw Error(
               "Implementer reported more work without a green commit",
             );
           await mark(s.stage, { implementation: result });
           continue;
         }
-        const sha = await head();
         if (
           sha === s.base ||
           !(await git("diff", "--name-only", s.base + "...HEAD"))
@@ -321,6 +351,7 @@ export async function worker(
               await waitDecision(dir, s.deadline),
             );
             await mark(decision.value === "yes" ? "ui-test" : "review", {
+              lastDecision: { kind: "ui", ...decision },
               uiDecision: decision.value,
               uiDecisionSource: decision.source,
               uiTestRequested: decision.value === "yes",
@@ -386,6 +417,7 @@ export async function worker(
             ...(s.addressedSuggestions || []),
             ...s.optional.map((r) => JSON.stringify(r)),
           ],
+          lastDecision: { kind: "optional", ...decision },
           decision: yes ? "yes" : "no",
           suggestionDecisionSource: decision.source,
           feedback: JSON.stringify(s.optional),
@@ -446,7 +478,7 @@ export async function worker(
     }
   } catch (e) {
     save(file, { ...s, error: e.message });
-    await writeReport(repo);
+    await writeReport(repo, id);
     throw e;
   }
 }

@@ -6,6 +6,8 @@ import fs from "node:fs";
 import { run, read, save } from "../plugins/ship-it/lib/system.mjs";
 import { install } from "../plugins/ship-it/lib/install.mjs";
 import { worker } from "../plugins/ship-it/lib/worker.mjs";
+import { codexUsage } from "../plugins/ship-it/lib/codex-usage.mjs";
+import { orchestratorMetrics, ticketMetrics } from "../plugins/ship-it/lib/metrics.mjs";
 import { acquireSlot, releaseSlot } from "../plugins/ship-it/lib/slots.mjs";
 import {
   createRequest,
@@ -21,7 +23,10 @@ import {
 } from "../plugins/ship-it/lib/policy.mjs";
 import {
   orchestrateStart,
+  orchestrateTrack,
+  compactAction,
   orchestrateNext,
+  orchestratePreflight,
   orchestrateSubmit,
   orchestrateDecide,
   orchestrateRecheck,
@@ -65,9 +70,10 @@ async function fixture({ checks = ["git diff --check"], files = {} } = {}) {
 
 function hubFor(
   r,
-  { number = 42, body = ticketBody, ciResults = ["SUCCESS"] } = {},
+  { number = 42, title = "Deliver output", body = ticketBody, ciResults = ["SUCCESS"] } = {},
 ) {
   const prs = [];
+  const titles = [];
   let ready = 0,
     ci = 0;
   const stateFile = path.join(r.store, "runs", String(number), "state.json");
@@ -77,13 +83,14 @@ function hubFor(
     branch: "main",
     list: async () => [],
     issue: async () => ({
-      title: "Deliver output",
+      title,
       body,
       state: "OPEN",
     }),
     merged: async () => true,
     gh: async (...a) => {
       if (a[0] !== "pr") throw Error("Unexpected gh " + a.join(" "));
+      if (["create", "edit"].includes(a[1])) titles.push(a[a.indexOf("--title") + 1]);
       if (a[1] === "list") return JSON.stringify(prs);
       if (a[1] === "create") {
         prs.push({ number: 7, url: "mock/7" });
@@ -110,6 +117,7 @@ function hubFor(
   return {
     hub,
     prs,
+    titles,
     ready: () => ready,
   };
 }
@@ -152,9 +160,6 @@ test("agent prompts ask for JSON with double-quoted keys", () => {
     implementationPrompt({
       guidance: "",
       brief: "",
-      stateFile: "",
-      hasCheckpoint: false,
-      hasFeedback: false,
     }),
     /double-quoted keys/,
   );
@@ -222,7 +227,7 @@ test("interactive ticket reaches the same repaired, reviewed PR as the unattende
   const { r, remote } = await fixture({
     files: { ".agents/skills/code-review/SKILL.md": "Project-specific review guidance" },
   });
-  const mock = hubFor(r);
+  const mock = hubFor(r, { title: "feat(scoring): #42 présélectionner les offres" });
   cleanup(t, r);
   const submit = (payload) =>
     orchestrateSubmit(r, "42", JSON.stringify(payload), { hub: mock.hub });
@@ -257,6 +262,10 @@ test("interactive ticket reaches the same repaired, reviewed PR as the unattende
   assert.equal(action.stage, "repair");
   assert.equal(action.repairs, 1);
   assert.match(state(r).feedback, /wrong/);
+  const checkpoint = read(path.join(path.dirname(stateFile(r)), "implementation-context.json"));
+  assert.equal(checkpoint.lastSlice.subject, "slice two");
+  assert.match(checkpoint.feedback, /wrong/);
+  assert.match(action.request.prompt, /implementation-context\.json/);
 
   write(action.request.cwd, "apps/front/output", "ok");
   action = await submit({
@@ -331,6 +340,7 @@ test("interactive ticket reaches the same repaired, reviewed PR as the unattende
   assert.equal(final.suggestionDecisionSource, "user");
   assert.equal(final.addressedSuggestions.length, 1);
   assert.equal(mock.prs.length, 1);
+  assert.deepEqual(mock.titles, ["feat(scoring): #42 présélectionner les offres"]);
   assert.equal(mock.ready(), 1);
   assert.equal(
     await run(remote, "git", ["rev-parse", "refs/heads/ship-it/ticket-42"]),
@@ -348,7 +358,7 @@ test("interactive ticket reaches the same repaired, reviewed PR as the unattende
     "slice two",
   ]);
   const report = fs.readFileSync(
-    path.join(r.root, ".ship-it", "artifact", "implementation-report.md"),
+    path.join(r.root, ".ship-it", "artifact", "42-ship-it-ticket-42.md"),
     "utf8",
   );
   assert.match(report, /Answered \*\*no\*\* by maintainer/);
@@ -469,7 +479,7 @@ test("CI failure returns to repair before the PR becomes ready", async (t) => {
   action = await submit({
     status: "complete",
     summary: "green behavior",
-    commit: "slice",
+    commit: "fix(output): preserve valid output",
     files: ["lib/output"],
   });
   action = await submit([
@@ -492,6 +502,8 @@ test("CI failure returns to repair before the PR becomes ready", async (t) => {
   assert.equal(action.type, "complete");
   assert.equal(state(r).repairs, 1);
   assert.equal(mock.ready(), 1);
+  assert.deepEqual(mock.titles, ["fix(output): #42 Deliver output", "fix(output): #42 Deliver output"]);
+  assert.equal(state(r).usage.length, 6);
 });
 
 test("restart reissues a pending request, applies a written result, and records timeout", async (t) => {
@@ -551,7 +563,7 @@ test("restart reissues a pending request, applies a written result, and records 
   action = await orchestrateNext(r, "42", { hub: mock.hub });
   assert.equal(action.type, "complete");
   const report = fs.readFileSync(
-    path.join(r.root, ".ship-it", "artifact", "implementation-report.md"),
+    path.join(r.root, ".ship-it", "artifact", "42-ship-it-ticket-42.md"),
     "utf8",
   );
   assert.match(report, /No response within 2 minutes; treated as no/);
@@ -677,7 +689,7 @@ test("interactive and unattended runs produce equivalent ticket state", async (t
   assert.equal(unattendedHub.ready(), 1);
   const report = (r, s) =>
     fs
-      .readFileSync(path.join(r.root, ".ship-it", "artifact", "implementation-report.md"), "utf8")
+      .readFileSync(path.join(r.root, ".ship-it", "artifact", "42-ship-it-ticket-42.md"), "utf8")
       .replace(/^Updated: .*$/m, "Updated: SAME")
       .replaceAll(s.sha, "SHA")
       .replaceAll(s.base, "BASE");
@@ -798,15 +810,15 @@ test("a prior yes re-runs UI testing for the repaired candidate without re-promp
   assert.equal(final.uiTestRequested, true);
   assert.equal(final.uiValidation[0].status, "pass");
   assert.match(
-    fs.readFileSync(path.join(r.root, ".ship-it", "artifact", "implementation-report.md"), "utf8"),
+    fs.readFileSync(path.join(r.root, ".ship-it", "artifact", "42-ship-it-ticket-42.md"), "utf8"),
     /Answered \*\*yes\*\* by maintainer/,
   );
 });
 
-test("plan-spec lists runnable and merge-blocked children within three slots", async (t) => {
+test("plan-spec lists runnable children and ignores specs beyond the hard limit", async (t) => {
   const store = fs.mkdtempSync(path.join(os.tmpdir(), "plan-spec-"));
   t.after(() => fs.rmSync(store, { recursive: true, force: true }));
-  const children = { 1: [11, 12], 2: [21] };
+  const children = { 1: [11, 12], 2: [21], 3: [31] };
   let merged = false;
   const hub = {
     list: async (p) => {
@@ -821,10 +833,161 @@ test("plan-spec lists runnable and merge-blocked children within three slots", a
     issue: async () => ({ body: "" }),
   };
   const r = { store };
-  let result = await planSpec(r, ["1", "2"], 3, { hub });
+  let result = await planSpec(r, ["1", "2"], undefined, { hub });
   assert.deepEqual(result.runnable.sort(), ["11", "21"]);
   assert.equal(result.tickets.find((x) => x.ticket === "12").status, "waiting-merge");
   merged = true;
-  result = await planSpec(r, ["1", "2"], 3, { hub });
-  assert.ok(result.runnable.includes("12"));
+  result = await planSpec(r, ["2", "1", "3", "4", "5"], undefined, { hub });
+  assert.deepEqual(result.specs, ["2", "1", "3"]);
+  assert.deepEqual(result.ignoredSpecs, ["4", "5"]);
+  assert.equal(result.notice, "The spec limit is 3. Ignored #4, #5.");
+  assert.equal(result.jobs, 3);
+  assert.deepEqual(result.runnable.sort(), ["11", "12", "21", "31"]);
+});
+
+test("preflight and slice progress expose hooks, TDD evidence, and measured usage", async (t) => {
+  const { r } = await fixture();
+  const mock = hubFor(r);
+  cleanup(t, r);
+  const notices = [];
+  const options = { hub: mock.hub, onProgress: (notice) => notices.push(notice) };
+  const launch = orchestratePreflight(r, "42");
+  assert.deepEqual(launch.hooks.checks, ["git diff --check"]);
+  assert.equal(fs.existsSync(stateFile(r)), false);
+  let action = await orchestrateStart(r, "42", options);
+  assert.match(action.request.prompt, /following TDD skill in full-auto mode/);
+  assert.match(action.request.prompt, /Run one cycle/);
+  const compact = compactAction(r, action);
+  assert.equal(compact.request.prompt, undefined);
+  assert.equal(compact.request.resultSchema, undefined);
+  assert.deepEqual(read(compact.request.requestFile), action.request);
+  assert.equal(compactAction(r, await orchestrateNext(r, "42", options)).request.requestFile,
+    compact.request.requestFile);
+  write(action.request.cwd, "apps/front/output", "ok");
+  action = await orchestrateSubmit(r, "42", JSON.stringify(createResult(action.request, {
+    status: "complete",
+    summary: "green slice",
+    commit: "deliver output",
+    files: ["apps/front/output"],
+    tdd: {
+      mode: "full-auto",
+      command: "test output",
+      red: "no output",
+      green: "output says ok",
+    },
+  }, { usage: { input_tokens: 950, cached_input_tokens: 500, output_tokens: 50, reasoning_output_tokens: 25 } })), options);
+  assert.equal(action.lastSlice.sha, state(r).sha);
+  assert.equal(action.lastSlice.tdd.red, "no output");
+  assert.ok(notices.some((notice) => notice.includes("committed")));
+  assert.ok(notices.some((notice) => notice.includes("checks → validate")));
+  action = await orchestrateSubmit(r, "42", JSON.stringify([
+    { criterion: 1, status: "pass", command: "test output", observed: "ok" },
+  ]), options);
+  assert.match(action.question, /browser validation/);
+  await assert.rejects(orchestrateDecide(r, "42", { source: "timeout" }, options), /still open/);
+  action = await orchestrateDecide(r, "42", { value: "no" }, options);
+  assert.deepEqual(action.lastDecision, { kind: "ui", value: "no", source: "user" });
+  action = await orchestrateSubmit(r, "42", JSON.stringify(createResult(
+    action.request, [], { usage: { input_tokens: 20, output_tokens: 30 } },
+  )), options);
+  assert.equal(action.type, "complete");
+  assert.equal(path.basename(action.report), "42-ship-it-ticket-42.md");
+  assert.deepEqual(mock.titles, ["feat: #42 Deliver output"]);
+  const report = fs.readFileSync(action.report, "utf8");
+  assert.match(report, /Measured total:\*\* 1,050/);
+  assert.match(report, /implement:\*\* 1,000/);
+  assert.match(report, /Input \/ output:\*\* 970 \/ 80/);
+  assert.match(report, /Cached input included in the total:\*\* 500/);
+  assert.match(report, /Reasoning included in output:\*\* 25/);
+  assert.match(report, /validate:\*\* ≈\d+ estimated for prompt and result text/);
+  assert.match(report, /review:\*\* 50/);
+  assert.match(report, /Full-auto TDD command/);
+});
+
+test("Codex telemetry belongs to the completed matching subagent result", async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ship-it-codex-usage-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const thread = "01a23a0e-5b7c-78d0-8d36-e44821247013";
+  const dir = path.join(home, "sessions", "2026", "12", "03");
+  const file = path.join(dir, `rollout-2026-12-03T01-00-00-${thread}.jsonl`);
+  fs.mkdirSync(dir, { recursive: true });
+  const result = { requestId: "run:review:1", payload: [] };
+  const counts = { input_tokens: 950, cached_input_tokens: 500, output_tokens: 50 };
+  const writeTranscript = (source, message) => fs.writeFileSync(file, [
+    { type: "session_meta", payload: { id: thread, source } },
+    { type: "event_msg", payload: { type: "token_count", info: { total_token_usage: counts } } },
+    { type: "event_msg", payload: { type: "task_complete", last_agent_message: message } },
+  ].map((event) => JSON.stringify(event)).join("\n"));
+  const subagent = { subagent: { thread_spawn: { parent_thread_id: "parent" } } };
+  writeTranscript(subagent, JSON.stringify({ version: 1, ...result }));
+  assert.deepEqual(await codexUsage(thread, result, home), counts);
+  assert.equal(await codexUsage(thread, { ...result, requestId: "other" }, home), undefined);
+  assert.equal(await codexUsage(thread, { ...result, payload: ["different"] }, home), undefined);
+  writeTranscript("vscode", "[]");
+  assert.equal(await codexUsage(thread, result, home), undefined);
+});
+
+test("Claude metrics count each response once and include an unsubmitted attempt", async (t) => {
+  const { r, tmp } = await fixture();
+  cleanup(t, r);
+  const configHome = path.join(tmp, "claude");
+  const previousHome = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = configHome;
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = previousHome;
+  });
+  const project = path.join(configHome, "projects", "fixture");
+  const sessionId = "fixture-session";
+  const parent = path.join(project, sessionId + ".jsonl");
+  const subagentDir = path.join(project, sessionId, "subagents");
+  const event = (id, output) => ({
+    type: "assistant", sessionId,
+    message: { id, model: "claude-fixture", usage: {
+      input_tokens: 10,
+      cache_read_input_tokens: 40,
+      cache_creation_input_tokens: 20,
+      output_tokens: output,
+      output_tokens_details: { thinking_tokens: 5 },
+    } },
+  });
+  const lines = (...events) => events.map((row) => JSON.stringify(row) + "\n").join("");
+  fs.mkdirSync(subagentDir, { recursive: true });
+  fs.writeFileSync(parent, lines(event("before", 10)));
+  await orchestratorMetrics(r, "begin", "ticket-42", "claude", sessionId);
+
+  const options = { hub: hubFor(r).hub };
+  const action = await orchestrateStart(r, "42", options);
+  const { requestId } = action.request;
+  await assert.rejects(orchestrateTrack(r, "42", "stale", "claude", "first"), /matching pending/);
+  await orchestrateTrack(r, "42", requestId, "claude", "first");
+  await orchestrateTrack(r, "42", requestId, "claude", "first");
+  await orchestrateTrack(r, "42", requestId, "claude", "second");
+  fs.writeFileSync(path.join(subagentDir, "agent-first.jsonl"), lines(event("aborted", 6)));
+  fs.writeFileSync(path.join(subagentDir, "agent-second.jsonl"), lines(event("same", 7), event("same", 10)));
+  write(action.request.cwd, "lib/output", "ok");
+  const next = await orchestrateSubmit(r, "42", JSON.stringify({
+    status: "complete", summary: "ok", commit: "feat: output", files: ["lib/output"],
+  }), { ...options, agentThread: "second" });
+  t.after(() => fs.rmSync(next.request.cwd, { recursive: true, force: true }));
+  const ticket = await ticketMetrics(r, "42");
+  assert.deepEqual(ticket.coverage, { measured: 2, recorded: 2 });
+  const submitted = ticket.attempts.find((entry) => entry.outcome === "submitted");
+  assert.equal(submitted.tokens, 80);
+  assert.equal(submitted.estimate, undefined);
+  assert.equal(submitted.cached, 40);
+  assert.equal(submitted.cacheWrite, 20);
+  assert.equal(submitted.reasoning, 5);
+  assert.equal(submitted.peakInput, 70);
+  assert.equal(submitted.modelCalls, 1);
+  assert.equal(ticket.attempts.find((entry) => entry.outcome === "unsubmitted").tokens, 76);
+  fs.unlinkSync(path.join(subagentDir, "agent-first.jsonl"));
+  assert.deepEqual((await ticketMetrics(r, "42")).coverage, ticket.coverage);
+  assert.match(fs.readFileSync(path.join(r.root, ".ship-it/artifact/42-ship-it-ticket-42.md"), "utf8"),
+    /Measurement coverage:\*\* 2 \/ 2 recorded stage calls/);
+
+  fs.appendFileSync(parent, lines(event("after", 12), { ...event("child", 20), isSidechain: true }));
+  const root = await orchestratorMetrics(r, "finish", "ticket-42");
+  assert.deepEqual(root.usage, { tokens: 82, output: 12, cached: 40, cacheWrite: 20, reasoning: 5, modelCalls: 1, input: 70 });
+  assert.deepEqual(await orchestratorMetrics(r, "finish", "ticket-42"), root);
 });

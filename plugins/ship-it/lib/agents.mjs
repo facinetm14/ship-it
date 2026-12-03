@@ -2,11 +2,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { run } from "./system.mjs";
-export async function agent({ engine, cwd, dir, role, prompt, env }) {
+import { claudeMessageMetrics, collectClaudeMessage } from "./transcript.mjs";
+import { measuredTokens } from "./usage.mjs";
+export async function agent({ engine, cwd, dir, role, prompt, env, onUsage }) {
   const filename = path.join(dir, role + "-" + randomUUID());
   const log = filename + ".log";
   const actions = new Set(),
     pending = new Map();
+  const claudeMessages = new Map();
   let result, usage;
   function onLine(line) {
     let event;
@@ -15,7 +18,11 @@ export async function agent({ engine, cwd, dir, role, prompt, env }) {
     } catch {
       return;
     }
-    if (event.type === "turn.completed") usage = event.usage;
+    if (engine === "claude") collectClaudeMessage(claudeMessages, event);
+    if (event.type === "turn.completed" || (event.type === "turn.failed" && event.usage)) {
+      usage = event.usage;
+      onUsage?.(usage);
+    }
     if (event.type === "item.completed") {
       const item = event.item;
       if (
@@ -45,9 +52,9 @@ export async function agent({ engine, cwd, dir, role, prompt, env }) {
       )
         actions.add(pending.get(entry.tool_use_id));
     }
-    if (event.type === "result" && !event.is_error) {
-      result = event.result;
-      usage = event.usage;
+    if (event.type === "result") {
+      if (!event.is_error) result = event.result;
+      if (event.usage) usage = event.usage;
     }
   }
   if (engine === "codex") {
@@ -68,20 +75,27 @@ export async function agent({ engine, cwd, dir, role, prompt, env }) {
     );
     result = fs.readFileSync(filename, "utf8").trim();
   } else if (engine === "claude") {
-    await run(
-      cwd,
-      "claude",
-      [
-        "-p",
-        "--no-session-persistence",
-        "--permission-mode",
-        "dontAsk",
-        "--verbose",
-        "--output-format",
-        "stream-json",
-      ],
-      { input: prompt, env, log, onLine },
-    );
+    try {
+      await run(
+        cwd,
+        "claude",
+        [
+          "-p",
+          "--no-session-persistence",
+          "--permission-mode",
+          "dontAsk",
+          "--verbose",
+          "--output-format",
+          "stream-json",
+        ],
+        { input: prompt, env, log, onLine },
+      );
+    } finally {
+      const details = claudeMessageMetrics(claudeMessages);
+      if (measuredTokens(usage, engine) !== undefined)
+        onUsage?.(usage, details && { peakInput: details.peakInput, models: details.models });
+      else if (details) onUsage?.(undefined, { ...details, source: "claude-stream" });
+    }
   } else throw Error("Unsupported agent " + engine);
   if (!result) throw Error("Missing agent result. See " + log);
   if (usage) fs.writeFileSync(filename + ".usage.json", JSON.stringify(usage));

@@ -2,16 +2,19 @@ import fs from "node:fs";
 import path from "node:path";
 import { lock, read, sleep } from "./system.mjs";
 import { github, leaves, prerequisites } from "./github.mjs";
+import { selectSpecs } from "./policy.mjs";
 import { claim, worker, runDir } from "./worker.mjs";
 const state = (r, id) => path.join(runDir(r, id), "state.json");
 export async function schedule(
   r,
   ids,
-  jobs,
-  { connect = github, work = worker, delay = () => sleep(15000) } = {},
+  jobs = 3,
+  { connect = github, work = worker, delay = () => sleep(15000), onNotice = console.error } = {},
 ) {
+  const { specs, notice } = selectSpecs(ids);
+  if (notice) onNotice(notice);
   const release = await lock(
-    r.store + "\0scheduler:" + ids.slice().sort().join(","),
+    r.store + "\0scheduler:" + specs.slice().sort().join(","),
   );
   if (!release) throw Error("These specs already have a scheduler");
   const active = new Map();
@@ -19,7 +22,7 @@ export async function schedule(
     const hub = await connect(r.root);
     for (;;) {
       const groups = [];
-      for (const parent of ids) {
+      for (const parent of specs) {
         const children = await hub.list("issues/" + parent + "/sub_issues");
         if (!children.length)
           throw Error("No child tickets on spec #" + parent);

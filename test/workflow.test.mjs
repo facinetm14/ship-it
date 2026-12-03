@@ -288,6 +288,7 @@ test("three specs share slots and a dependent child waits for human merge", asyn
     active = 0,
     peak = 0;
   const done = [];
+  const notices = [];
   const children = { 1: [11, 12], 2: [21], 3: [31] };
   const hub = {
     list: async (p) => {
@@ -314,13 +315,15 @@ test("three specs share slots and a dependent child waits for human merge", asyn
     if (done.includes("11")) merged = true;
     await new Promise((resolve) => setTimeout(resolve, 5));
   };
-  await schedule(r, ["1", "2", "3"], 3, {
+  await schedule(r, ["1", "2", "3", "4"], undefined, {
     connect: async () => hub,
     work,
     delay,
+    onNotice: (message) => notices.push(message),
   });
   assert.equal(peak, 3);
   assert.deepEqual(done.sort(), ["11", "12", "21", "31"]);
+  assert.deepEqual(notices, ["The spec limit is 3. Ignored #4."]);
 });
 
 import { verifyActions } from "../plugins/ship-it/lib/agents.mjs";
@@ -344,4 +347,22 @@ test("an oversized child runs through its testable grandchildren", async () => {
     await leaves([{ number: 2, sub_issues_summary: { total: 1 } }], list),
     [terminal],
   );
+});
+
+test("reinitializing refreshes managed skills and preserves custom edits", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ship-it-skill-refresh-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const r = { root, config: path.join(root, ".ship-it.json") };
+  install(r);
+  const catalog = path.join(root, ".ship-it", "skills");
+  const manifest = path.join(catalog, "managed-skills.json");
+  const previous = "previous bundled workflow";
+  const shipIt = path.join(catalog, "ship-it", "SKILL.md");
+  const custom = path.join(catalog, "implement", "SKILL.md");
+  save(manifest, { ...read(manifest), "ship-it": "f137ff9fd3c09484cffdde53d1088ea1234700f302f2a89dfae0333b95b4381d" });
+  fs.writeFileSync(shipIt, previous);
+  fs.writeFileSync(custom, "project-specific implementer");
+  install(r);
+  assert.match(fs.readFileSync(shipIt, "utf8"), /orchestrate preflight/);
+  assert.equal(fs.readFileSync(custom, "utf8"), "project-specific implementer");
 });

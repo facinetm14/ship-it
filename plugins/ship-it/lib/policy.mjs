@@ -2,8 +2,22 @@
 // interactive orchestrator. Keep limits, prompts and decision rules here so a
 // skill cannot drift into a second state machine.
 
+import path from "node:path";
+import { save, ticketId } from "./system.mjs";
+
 export const REPAIR_LIMIT = 3;
 export const DECISION_TIMEOUT_MS = 120000;
+export const SPEC_LIMIT = 3;
+
+export function selectSpecs(values) {
+  if (!values.length) throw Error("Provide at least one spec number");
+  const specs = values.slice(0, SPEC_LIMIT).map(ticketId);
+  const ignoredSpecs = values.slice(SPEC_LIMIT).map(String);
+  const notice = ignoredSpecs.length
+    ? `The spec limit is ${SPEC_LIMIT}. Ignored ${ignoredSpecs.map((id) => "#" + id).join(", ")}.`
+    : undefined;
+  return { specs, ignoredSpecs, notice };
+}
 
 export function repairExhausted(state) {
   return state.repairs > REPAIR_LIMIT;
@@ -30,25 +44,40 @@ export function reviewPolicy(rows, addressedSuggestions = []) {
 }
 
 export const implementationSchema =
-  '{"status":"more"|"complete"|"blocked","summary":"behavior, red/green evidence, or reason blocked","commit":"short commit subject","files":["paths to commit"],"sizeReason":"why an oversized PR cannot be split, if applicable"}';
+  '{"status":"more"|"complete"|"blocked","summary":"behavior, red/green evidence, or reason blocked","commit":"short commit subject","files":["paths to commit"],"sizeReason":"why an oversized PR cannot be split, if applicable","tdd":{"mode":"full-auto","command":"focused test command","red":"test and observed failure or stated reason red was inapplicable","green":"observed passing result"}}';
+
+export function sliceCheckpoint(slice, sha, subject) {
+  const tdd = slice.tdd;
+  const hasEvidence = tdd?.mode === "full-auto" &&
+    [tdd.command, tdd.red, tdd.green].every((part) => typeof part === "string" && part.trim());
+  return { sha, subject, summary: slice.summary, tdd: hasEvidence ? tdd : null };
+}
+
+export function implementationContext(dir, state) {
+  if (!state.implementation && !state.feedback) return;
+  const file = path.join(dir, "implementation-context.json");
+  const slice = state.lastSlice;
+  save(file, {
+    base: state.base,
+    lastSlice: slice && { sha: slice.sha, subject: slice.subject },
+    feedback: state.feedback || undefined,
+  });
+  return file;
+}
 
 export function implementationPrompt({
   guidance,
   brief,
-  stateFile,
-  hasCheckpoint,
-  hasFeedback,
+  contextFile,
 }) {
   return (
     guidance +
-    "\nImplement ONE independently green slice in this worktree using full-auto TDD. Inspect existing commits and pending edits first. The runner can commit your edits. Return ONLY JSON with double-quoted keys: " +
+    "\nImplement ONE independently green slice in this worktree using full-auto TDD. Inspect existing commits and pending edits first. Leave your changes for the runner to commit. Record the observed TDD evidence in the tdd object for each green slice. Return ONLY JSON with double-quoted keys: " +
     implementationSchema +
     ". Use more when another behavior remains, blocked for a material scope change or missing prerequisite. Target 400 handwritten changed lines for the whole PR. Identify a split before expanding scope; explain indivisible overages. Leave publication to the runner.\n" +
     brief +
-    "\nPrior green checkpoint: " +
-    (hasCheckpoint ? "Read green checkpoints in " + stateFile : "none") +
-    "\nRequested repairs: " +
-    (hasFeedback ? "Read feedback in " + stateFile : "none")
+    (contextFile ? "\nRead the latest checkpoint and any repair feedback at " + contextFile +
+      ". Use git log from its base through HEAD to recover earlier slices." : "")
   );
 }
 

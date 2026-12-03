@@ -11,15 +11,21 @@ import {
   verifyActions,
 } from "./agents.mjs";
 import { bucket, ciResult, diffSize, publishCandidate } from "./delivery.mjs";
+import { measuredTokens, recordUsage, usageFor } from "./usage.mjs";
+import { codexUsage } from "./codex-usage.mjs";
+import { threadMetrics, validAgent } from "./metrics.mjs";
 import { writeReport } from "./report.mjs";
-import { guidance as skillGuidance, provisionWorktree, reviewGuidance } from "./install.mjs";
+import { guidance as skillGuidance, provisionWorktree, implementationGuidance, reviewGuidance } from "./install.mjs";
 import {
+  implementationContext,
   implementationPrompt,
+  sliceCheckpoint,
   implementationSchema,
   decisionDeadline,
   repairExhausted,
   reviewPolicy,
   reviewPrompt,
+  selectSpecs,
   uiTestPrompt,
   validationPrompt,
 } from "./policy.mjs";
@@ -55,6 +61,9 @@ const base = (ctx) => ({
   candidateSha: ctx.s.sha ?? null,
   attempt: ctx.s.attempt || 0,
   repairs: ctx.s.repairs || 0,
+  lastSlice: ctx.s.lastSlice,
+  lastDecision: ctx.s.lastDecision,
+  ...(ctx.s.stage === "repair" ? { feedback: ctx.s.feedback } : {}),
 });
 
 const delegate = (ctx) => ({
@@ -63,6 +72,18 @@ const delegate = (ctx) => ({
   request: ctx.s.pendingRequest,
 });
 
+export function compactAction(repo, action) {
+  if (action.type !== "delegate") return action;
+  const { prompt, resultSchema, ...request } = action.request;
+  const requestFile = path.join(runDir(repo, action.ticket), "requests", request.attempt + ".json");
+  save(requestFile, { ...request, prompt, resultSchema });
+  return {
+    ...action,
+    request: { ...request, requestFile },
+    feedback: action.feedback?.length > 320 ? action.feedback.slice(0, 317) + "..." : action.feedback,
+  };
+}
+
 const decisionAction = (ctx) => ({
   ...base(ctx),
   type: "decision",
@@ -70,6 +91,9 @@ const decisionAction = (ctx) => ({
   deadline: ctx.s.deadline,
   timeoutMs: Math.max(0, ctx.s.deadline - Date.now()),
   default: "no",
+  question: ctx.s.stage === "ui-decision"
+    ? "Run browser validation for the frontend changes?"
+    : "Fix the optional review findings before opening or updating the pull request?",
   items: ctx.s.stage === "decision" ? ctx.s.optional : undefined,
   validation: ctx.s.stage === "ui-decision" ? ctx.s.validation : undefined,
 });
@@ -119,7 +143,7 @@ async function withTicketLock(repo, id, fn) {
   }
 }
 
-async function open(repo, id, { hub, jobs = 3 } = {}) {
+async function open(repo, id, { hub, jobs = 3, onProgress } = {}) {
   id = String(id);
   const dir = runDir(repo, id),
     file = statePath(repo, id);
@@ -173,13 +197,17 @@ async function open(repo, id, { hub, jobs = 3 } = {}) {
     clean,
     frontendChanged,
     jobs,
+    onProgress,
   };
 }
 
 async function mark(ctx, stage, extra = {}) {
+  const previousStage = ctx.s.stage;
   Object.assign(ctx.s, { stage, error: null, pendingRequest: null }, extra);
+  if (stage === "ready") ctx.s.finishedAt ??= new Date().toISOString();
   save(ctx.file, ctx.s);
-  await writeReport(ctx.repo);
+  if (stage !== previousStage) ctx.onProgress?.(`#${ctx.id} ${previousStage} → ${stage}`);
+  await writeReport(ctx.repo, ctx.id);
 }
 
 async function runHooks(ctx, name, cwd = ctx.work) {
@@ -193,6 +221,7 @@ async function runHooks(ctx, name, cwd = ctx.work) {
   const commands = ctx.cfg.hooks[name];
   for (let i = done; i < commands.length; i++) {
     const cmd = commands[i];
+    ctx.onProgress?.(`#${ctx.id} ${name} ${i + 1}/${commands.length} · ${cmd}`);
     fs.appendFileSync(
       ctx.log,
       "\n" + (ctx.s.sha || ctx.s.base) + " " + name + " $ " + cmd + "\n",
@@ -375,7 +404,7 @@ async function applyImplementation(ctx, result) {
   if (slice.status === "blocked") {
     ctx.s.error = "Implementation blocked: " + slice.summary;
     save(ctx.file, ctx.s);
-    await writeReport(ctx.repo);
+    await writeReport(ctx.repo, ctx.id);
     releaseSlot(ctx.repo, ctx.id);
     ctx.s.slot = null;
     save(ctx.file, ctx.s);
@@ -401,16 +430,20 @@ async function applyImplementation(ctx, result) {
     if (!(await ctx.clean()))
       throw Error("Unclaimed files remain in the ticket worktree");
   }
+  const sha = await ctx.head();
+  if (sha !== ctx.s.requestHead) {
+    ctx.s.lastSlice = sliceCheckpoint(slice, sha, await ctx.git("log", "-1", "--format=%s", sha));
+    ctx.onProgress?.(`#${ctx.id} committed ${sha.slice(0, 7)} · ${ctx.s.lastSlice.subject}`);
+  }
   const combined = [ctx.s.implementation, slice.summary]
     .filter(Boolean)
     .join("\n");
   if (slice.status === "more") {
-    if ((await ctx.head()) === ctx.s.requestHead)
+    if (sha === ctx.s.requestHead)
       throw Error("Implementer reported more work without a green commit");
     await mark(ctx, "implement", { implementation: combined });
     return;
   }
-  const sha = await ctx.head();
   if (
     sha === ctx.s.base ||
     !(await ctx.git("diff", "--name-only", ctx.s.base + "...HEAD"))
@@ -520,7 +553,44 @@ async function applyReview(ctx, result) {
   await mark(ctx, "publish", { review: rows });
 }
 
-async function applyResult(ctx, result) {
+async function applyResult(ctx, result, { agentThread, codexThread } = {}) {
+  const tracked = (ctx.s.agentAttempts || []).filter((entry) => entry.requestId === result.requestId);
+  const agentId = agentThread ?? codexThread;
+  const attempt = agentId ? tracked.find((entry) => entry.threadId === agentId) :
+    tracked.length === 1 ? tracked[0] : undefined;
+  if (!attempt && codexThread && measuredTokens(result.usage, "codex") === undefined) {
+    const usage = await codexUsage(codexThread, result);
+    if (usage) {
+      result.usage = usage;
+      result.usageProvider = "codex";
+    }
+  }
+  await Promise.all(tracked.map(async (entry) => {
+    entry.telemetry = await threadMetrics(entry.engine, entry.threadId, true) ?? entry.telemetry;
+  }));
+  let telemetry = attempt?.telemetry;
+  const engine = attempt?.engine ?? result.usageProvider ?? ctx.cfg.agent;
+  const usage = usageFor(result.usage, engine, ctx.s.pendingRequest.prompt, result.payload);
+  if (telemetry?.tokens !== undefined) usage.estimate = undefined;
+  if (usage.tokens !== undefined && telemetry) {
+    const { peakInput, models, modelCalls } = telemetry;
+    if (usage.output === telemetry.output && usage.tokens === telemetry.tokens)
+      usage.reasoning ??= telemetry.reasoning;
+    telemetry = { peakInput, models, modelCalls };
+  }
+  const completedAt = new Date().toISOString();
+  const startedAt = attempt?.startedAt ?? ctx.s.pendingRequest.createdAt;
+  recordUsage(ctx.s, result.stage, {
+    ...usage,
+    ...telemetry,
+    source: telemetry?.source ?? (usage.tokens !== undefined ? "host-result" : undefined),
+    engine,
+    threadId: attempt?.threadId,
+    startedAt,
+    completedAt,
+    durationMs: Math.max(0, Date.parse(completedAt) - Date.parse(startedAt)),
+    outcome: result.payload?.status === "blocked" ? "blocked" : "submitted",
+  }, result.requestId);
   if (ctx.s.stage === "implement" || ctx.s.stage === "repair")
     return applyImplementation(ctx, result);
   if (ctx.s.stage === "validate") return applyValidation(ctx, result);
@@ -531,8 +601,12 @@ async function applyResult(ctx, result) {
 
 async function applyDecision(ctx, value, source) {
   const yes = value === "yes";
-  if (ctx.s.stage === "ui-decision") {
+  const kind = ctx.s.stage === "ui-decision" ? "ui" : "optional";
+  const lastDecision = { kind, value, source };
+  ctx.onProgress?.(`#${ctx.id} ${kind} decision · ${value} (${source})`);
+  if (kind === "ui") {
     await mark(ctx, yes ? "ui-test" : "review", {
+      lastDecision,
       uiDecision: value,
       uiDecisionSource: source,
       uiTestRequested: yes,
@@ -541,6 +615,7 @@ async function applyDecision(ctx, value, source) {
     return;
   }
   await mark(ctx, yes ? "repair" : "publish", {
+    lastDecision,
     addressedSuggestions: [
       ...(ctx.s.addressedSuggestions || []),
       ...ctx.s.optional.map((r) => JSON.stringify(r)),
@@ -559,7 +634,7 @@ async function issueImplementation(ctx) {
       "Repair limit reached. Resolve in the worktree and resume --recheck.",
       "ship-it orchestrate recheck " + ctx.id,
     );
-  const guidance = skillGuidance(ctx.repo, ctx.cfg.agent, "implement");
+  const guidance = implementationGuidance(ctx.repo, ctx.cfg.agent);
   ctx.s.requestHead = await ctx.head();
   save(ctx.file, ctx.s);
   return issueRequest(ctx, {
@@ -570,9 +645,7 @@ async function issueImplementation(ctx) {
     prompt: implementationPrompt({
       guidance,
       brief: ctx.brief,
-      stateFile: ctx.file,
-      hasCheckpoint: Boolean(ctx.s.implementation),
-      hasFeedback: Boolean(ctx.s.feedback),
+      contextFile: implementationContext(ctx.dir, ctx.s),
     }),
     resultSchema: implementationSchema,
   });
@@ -657,7 +730,7 @@ async function pollCi(ctx, { wait = false } = {}) {
     releaseSlot(ctx.repo, ctx.id);
     ctx.s.slot = null;
     save(ctx.file, ctx.s);
-    await writeReport(ctx.repo);
+    await writeReport(ctx.repo, ctx.id);
     return { status: "passed", detail };
   }
 }
@@ -668,7 +741,7 @@ async function complete(ctx) {
     ctx.s.slot = null;
     save(ctx.file, ctx.s);
   }
-  const report = await writeReport(ctx.repo);
+  const report = await writeReport(ctx.repo, ctx.id);
   return {
     ...base(ctx),
     type: "complete",
@@ -816,7 +889,7 @@ async function runLocked(repo, id, fn) {
       if (fs.existsSync(file)) {
         const s = read(file);
         save(file, { ...s, error: e.message });
-        await writeReport(repo);
+        await writeReport(repo, id);
       }
       throw e;
     }
@@ -831,6 +904,7 @@ export async function orchestrateStart(repo, id, options = {}) {
     save(file, {
       id,
       runId: id + "-" + randomUUID(),
+      startedAt: new Date().toISOString(),
       stage: "start",
       repairs: 0,
       attempt: 0,
@@ -847,6 +921,24 @@ export async function orchestrateNext(repo, id, options = {}) {
   return runLocked(repo, id, async () => {
     const ctx = await open(repo, id, options);
     return drive(ctx, options);
+  });
+}
+
+export async function orchestrateTrack(repo, id, requestId, engine, threadId) {
+  if (!validAgent(engine, threadId)) throw Error("Expected a Codex or Claude agent ID");
+  return withTicketLock(repo, id, () => {
+    const file = statePath(repo, id);
+    const state = read(file);
+    const request = state.pendingRequest;
+    if (request?.requestId !== requestId) throw Error("No matching pending stage request");
+    state.agentAttempts ??= [];
+    const prior = state.agentAttempts.find((entry) => entry.engine === engine && entry.threadId === threadId);
+    if (prior && prior.requestId !== requestId) throw Error("Agent already belongs to another request");
+    if (!prior) {
+      state.agentAttempts.push({ requestId, stage: request.stage, engine, threadId, startedAt: new Date().toISOString() });
+      save(file, state);
+    }
+    return { type: "tracked", ticket: id, requestId, threadId };
   });
 }
 
@@ -888,7 +980,7 @@ export async function orchestrateSubmit(repo, id, raw, options = {}) {
         return { ...(await drive(ctx, options)), duplicate: true };
       throw Error("Stale agent result: " + reason);
     }
-    const applied = await applyResult(ctx, result);
+    const applied = await applyResult(ctx, result, options);
     ctx.s.pendingRequest = null;
     ctx.s.lastResultId = result.requestId;
     save(ctx.file, ctx.s);
@@ -899,12 +991,14 @@ export async function orchestrateSubmit(repo, id, raw, options = {}) {
 }
 
 export async function orchestrateDecide(repo, id, input, options = {}) {
+  const receivedAt = Date.now();
   return runLocked(repo, id, async () => {
     const ctx = await open(repo, id, options);
     if (!["decision", "ui-decision"].includes(ctx.s.stage))
       throw Error("No pending decision for #" + ctx.id);
-    const late =
-      Date.now() >= ctx.s.deadline || input.source === "timeout";
+    const late = receivedAt >= ctx.s.deadline;
+    if (input.source === "timeout" && !late)
+      throw Error("The decision window is still open until " + new Date(ctx.s.deadline).toISOString());
     if (!late && !["yes", "no"].includes(input.value))
       throw Error("Expected yes or no for a pending decision");
     const value = late ? "no" : input.value;
@@ -956,6 +1050,22 @@ export async function orchestrateRecheck(repo, id, options = {}) {
   });
 }
 
+export function orchestratePreflight(repo, id) {
+  const cfg = config(repo);
+  const file = statePath(repo, id);
+  const state = fs.existsSync(file) ? read(file) : {};
+  return {
+    version: ACTION_VERSION,
+    type: "preflight",
+    ticket: String(id),
+    worktree: state.work || fs.realpathSync(os.tmpdir()),
+    gitMetadata: path.dirname(repo.store),
+    hooks: cfg.hooks,
+    github: ["Read ticket and checks", "Push the ticket branch", "Create or update its pull request"],
+    optional: ["Start project services and run browser validation if requested"],
+  };
+}
+
 export async function orchestrateStatus(repo, id) {
   id = String(id);
   const file = statePath(repo, id);
@@ -971,14 +1081,12 @@ export async function orchestrateStatus(repo, id) {
 }
 
 export async function planSpec(repo, ids, jobs = 3, { hub } = {}) {
-  ids = ids.map(String);
-  if (!ids.length || ids.length > 3)
-    throw Error("Use 1–3 spec numbers");
+  const selection = selectSpecs(ids);
   if (!Number.isInteger(jobs) || jobs < 1 || jobs > 3)
-    throw Error("Use --jobs 1..3");
+    throw Error("Expected one to three ticket slots");
   hub ??= await github(repo.root);
   const groups = [];
-  for (const parent of ids) {
+  for (const parent of selection.specs) {
     const children = await hub.list("issues/" + parent + "/sub_issues");
     if (!children.length) throw Error("No child tickets on spec #" + parent);
     groups.push(
@@ -1022,7 +1130,7 @@ export async function planSpec(repo, ids, jobs = 3, { hub } = {}) {
   const occupied = occupiedSlots(repo, jobs);
   return {
     version: ACTION_VERSION,
-    specs: ids,
+    ...selection,
     jobs,
     occupied,
     available: Math.max(0, jobs - occupied),

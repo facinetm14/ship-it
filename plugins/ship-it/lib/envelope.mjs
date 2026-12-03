@@ -39,7 +39,7 @@ export function createRequest({
   };
 }
 
-export function createResult(request, payload, { actions, completedAt } = {}) {
+export function createResult(request, payload, { actions, completedAt, usage } = {}) {
   return {
     version: RESULT_VERSION,
     requestId: request.requestId,
@@ -50,6 +50,7 @@ export function createResult(request, payload, { actions, completedAt } = {}) {
     attempt: request.attempt,
     payload,
     ...(actions ? { actions } : {}),
+    ...(usage ? { usage } : {}),
     completedAt: completedAt || new Date().toISOString(),
   };
 }

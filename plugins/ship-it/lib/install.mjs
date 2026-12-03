@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { read, run, save } from "./system.mjs";
 export const skills = fileURLToPath(new URL("../catalog/", import.meta.url));
@@ -46,6 +47,14 @@ export function guidance(repo, agent, name) {
   throw Error("Missing skill " + name);
 }
 
+export function implementationGuidance(repo, agent) {
+  return [
+    guidance(repo, agent, "implement"),
+    "Apply the following TDD skill in full-auto mode.",
+    guidance(repo, agent, "tdd"),
+  ].join("\n");
+}
+
 export function reviewGuidance(repo, agent) {
   return [guidance(repo, agent, "review"), guidance(repo, agent, "code-review")].join("\n");
 }
@@ -72,6 +81,16 @@ export async function provisionWorktree(repo, work) {
   }
 }
 
+// Allow init to refresh these previously shipped, unmodified skill copies.
+const previousBundledSkills = {
+  "ship-it": "527798328bacf459fba5faf0592e193f0556be58bd4b7ffa1eb8959c7d8587ce",
+  "implement": "c90fe5f3081f217b54f4147eaa896d880bc3e62b5e8ec78a6a7e9478b565fa9c",
+  "implement-spec": "ac7b0e7cbe88fa9e9bd961274374e1f8f063a495045af8c3ce709c2c2054bdc2",
+};
+
+const skillHash = (file) =>
+  createHash("sha256").update(fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n")).digest("hex");
+
 export function install(repo, extra = [], agent = "codex") {
   if (!/^[a-z][a-z0-9-]*$/.test(agent)) throw Error("Invalid agent name");
   const available = fs.readdirSync(skills).filter(name =>
@@ -94,11 +113,27 @@ export function install(repo, extra = [], agent = "codex") {
   const helper = new URL("../bin/ship-it.mjs", import.meta.url);
   fs.writeFileSync(path.join(repo.root, ".ship-it", "cli.mjs"),
     "import " + JSON.stringify(helper.href) + ";\n");
+  const manifest = path.join(catalog, "managed-skills.json");
+  const managed = fs.existsSync(manifest) ? read(manifest) : {};
   for (const name of available) {
+    const source = path.join(skills, name);
     const dest = path.join(catalog, name);
-    if (!fs.existsSync(dest))
-      fs.cpSync(path.join(skills, name), dest, { recursive: true });
+    const bundledFile = path.join(source, "SKILL.md");
+    const localFile = path.join(dest, "SKILL.md");
+    const bundled = skillHash(bundledFile);
+    if (!fs.existsSync(dest)) {
+      fs.cpSync(source, dest, { recursive: true });
+    } else {
+      if (!fs.existsSync(localFile)) continue;
+      const local = skillHash(localFile);
+      if (local === (managed[name] ?? previousBundledSkills[name]) && local !== bundled)
+        fs.copyFileSync(bundledFile, localFile);
+      else if (local !== bundled)
+        continue;
+    }
+    managed[name] = bundled;
   }
+  save(manifest, managed);
   const entries = agentSkills(repo.root, agent);
   fs.mkdirSync(entries, { recursive: true });
   for (const name of selected) {
