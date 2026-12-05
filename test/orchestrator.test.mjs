@@ -19,6 +19,8 @@ import {
   implementationPrompt,
   implementationSchema,
   reviewPrompt,
+  repairFeedback,
+  repairEvidenceReference,
   validationPrompt,
 } from "../plugins/ship-it/lib/policy.mjs";
 import {
@@ -167,9 +169,40 @@ test("agent prompts ask for JSON with double-quoted keys", () => {
     validationPrompt({ brief: "", criteria: [] }),
     /double-quoted keys/,
   );
+  assert.match(validationPrompt({ brief: "", criteria: [] }), /no narrative/);
   assert.match(
     reviewPrompt({ guidance: "", brief: "", base: "a", sha: "b" }),
     /\{"severity":"critical"/,
+  );
+  assert.match(
+    reviewPrompt({ guidance: "", brief: "", base: "a", sha: "b" }),
+    /no introduction, summary, or narrative outside the JSON/,
+  );
+});
+
+test("repair feedback stays bounded and points to complete logs", () => {
+  const short = "hook failed";
+  assert.equal(repairFeedback(short, "checks.log"), short);
+  const bounded = repairFeedback("START" + "x".repeat(20_000) + "END", "checks.log");
+  assert.ok(bounded.length <= 6_000);
+  assert.ok(bounded.startsWith("START"));
+  assert.ok(bounded.endsWith("END"));
+  assert.match(bounded, /middle omitted/);
+  assert.match(bounded, /checks\.log/);
+  assert.match(bounded, /complete evidence/);
+});
+
+test("repair feedback references the saved evidence for its stage", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "repair-evidence-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, "review-deadbeef.json"), "[]");
+  assert.equal(
+    repairEvidenceReference(dir, "review", "deadbeef", "checks.log"),
+    path.join(dir, "review-deadbeef.json"),
+  );
+  assert.equal(
+    repairEvidenceReference(dir, "validate", "missing", "checks.log"),
+    "checks.log",
   );
 });
 

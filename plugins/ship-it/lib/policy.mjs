@@ -2,12 +2,37 @@
 // interactive orchestrator. Keep limits, prompts and decision rules here so a
 // skill cannot drift into a second state machine.
 
+import fs from "node:fs";
 import path from "node:path";
 import { save, ticketId } from "./system.mjs";
 
 export const REPAIR_LIMIT = 3;
 export const DECISION_TIMEOUT_MS = 120000;
 export const SPEC_LIMIT = 3;
+export const MAX_REPAIR_FEEDBACK_CHARS = 6000;
+
+// Keep repair prompts bounded while leaving the original hook output in the
+// run's checks.log and structured evidence files on disk.
+export function repairFeedback(value, reference = "the Ship It run logs") {
+  const text = String(value ?? "");
+  if (text.length <= MAX_REPAIR_FEEDBACK_CHARS) return text;
+  const marker = `\n… middle omitted; see ${reference} for the complete evidence.\n`;
+  const excerptLength = MAX_REPAIR_FEEDBACK_CHARS - marker.length;
+  const headLength = Math.ceil(excerptLength / 2);
+  const tailLength = Math.floor(excerptLength / 2);
+  return text.slice(0, headLength) + marker + text.slice(-tailLength);
+}
+
+export function repairEvidenceReference(dir, stage, sha, fallback) {
+  const name = {
+    validate: "validation",
+    "ui-test": "ui-validation",
+    review: "review",
+  }[stage];
+  if (!name || !sha) return fallback;
+  const file = path.join(dir, `${name}-${sha}.json`);
+  return fs.existsSync(file) ? file : fallback;
+}
 
 export function selectSpecs(values) {
   if (!values.length) throw Error("Provide at least one spec number");
@@ -83,7 +108,7 @@ export function implementationPrompt({
 
 export function validationPrompt({ brief, criteria }) {
   return (
-    "Independently exercise each criterion on this checkout. Use the normal browser/API/CLI entry point. Return only a JSON array with double-quoted keys, in order, with criterion (1-based), status (pass/fail/unverified), command (copy the actual executed command or exact MCP tool name) and observed result. A code reading alone is unverified. Leave tracked files intact.\n" +
+    "Independently exercise each criterion on this checkout. Use the normal browser/API/CLI entry point. Return only a JSON array with double-quoted keys, in order, with criterion (1-based), status (pass/fail/unverified), command (copy the actual executed command or exact MCP tool name) and observed result. Keep each observed result to the outcome and essential evidence; no narrative or repeated context. A code reading alone is unverified. Leave tracked files intact.\n" +
     brief +
     "\nCriteria: " +
     JSON.stringify(criteria)
@@ -106,7 +131,7 @@ export function reviewPrompt({ guidance, brief, base, sha }) {
     base +
     "..." +
     sha +
-    ' for correctness, regression, repo standards and spec gaps. Cite affected code, reproducible evidence and impact. Return only a JSON array with double-quoted keys of {"severity":"critical"|"high"|"medium"|"low","evidence":"...","impact":"..."}. Empty array if clean.\n' +
+    ' for correctness, regression, repo standards and spec gaps. Report only actionable findings. Keep evidence and impact concise and specific: identify affected code, reproducible evidence, and consequence. Return only a JSON array with double-quoted keys of {"severity":"critical"|"high"|"medium"|"low","evidence":"...","impact":"..."}; no introduction, summary, or narrative outside the JSON. Return [] if clean.\n' +
     brief
   );
 }

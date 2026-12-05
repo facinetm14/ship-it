@@ -22,6 +22,8 @@ import {
   reviewPrompt,
   uiTestPrompt,
   validationPrompt,
+  repairFeedback,
+  repairEvidenceReference,
 } from "./policy.mjs";
 
 class RepairRequired extends Error {}
@@ -380,7 +382,8 @@ export async function worker(
           });
         } catch (e) {
           if (!(e instanceof RepairRequired)) throw e;
-          await mark("repair", { feedback: e.message, repairs: s.repairs + 1 });
+          const evidence = repairEvidenceReference(dir, s.stage, s.sha, log);
+          await mark("repair", { feedback: repairFeedback(e.message, evidence), repairs: s.repairs + 1 });
           continue;
         }
       }
@@ -400,7 +403,8 @@ export async function worker(
           save(path.join(dir, "ui-validation-" + s.sha + ".json"), result);
           if (result.some((r) => r.status !== "pass"))
             throw new RepairRequired(
-              "Requested UI test did not pass: " + JSON.stringify(result),
+              repairFeedback("Requested UI test did not pass: " + JSON.stringify(result),
+                repairEvidenceReference(dir, "ui-test", s.sha, log)),
             );
           await mark("review", { uiValidation: result });
         } finally {
@@ -463,7 +467,7 @@ export async function worker(
           if (status === "failed") {
             await mark("repair", {
               repairs: s.repairs + 1,
-              feedback: "CI failure at " + s.pr + " " + JSON.stringify(checks),
+              feedback: repairFeedback("CI failure at " + s.pr + " " + JSON.stringify(checks), log),
             });
             continue;
           }

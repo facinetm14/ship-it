@@ -28,6 +28,8 @@ import {
   selectSpecs,
   uiTestPrompt,
   validationPrompt,
+  repairFeedback,
+  repairEvidenceReference,
 } from "./policy.mjs";
 import {
   createRequest,
@@ -387,8 +389,14 @@ async function createSandbox(ctx, prefix) {
 }
 
 async function markRepair(ctx, feedback) {
+  const evidence = repairEvidenceReference(
+    ctx.dir,
+    ctx.s.stage,
+    ctx.s.sha,
+    path.join(ctx.dir, "checks.log"),
+  );
   await mark(ctx, "repair", {
-    feedback,
+    feedback: repairFeedback(feedback, evidence),
     repairs: (ctx.s.repairs || 0) + 1,
   });
 }
