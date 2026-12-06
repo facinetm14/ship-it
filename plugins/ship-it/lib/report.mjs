@@ -15,7 +15,7 @@ const decisionText = (value, source) => {
 function render(s, usage) {
   const id = s.id;
   const lines = [
-    `## Ticket #${id}${s.title ? ` — ${s.title}` : ""}`,
+    `## Ticket ${s.ticketLabel || "#" + id}${s.title ? ` — ${s.title}` : ""}`,
     "",
     `- **Status:** ${s.stage}${s.error ? ` — ${s.error}` : ""}`,
     `- **Pull request:** ${s.pr || "Not created"}`,
@@ -60,6 +60,13 @@ function render(s, usage) {
     lines.push("", "### Acceptance evidence", "");
     for (const row of s.validation)
       lines.push(`- ${row.status}: ${row.observed} (${row.command})`);
+  }
+  if (s.security) {
+    lines.push("", "### Security review", "");
+    if (!s.security.findings?.length) lines.push("No critical, high, medium or low findings reported.");
+    for (const finding of s.security.findings || [])
+      lines.push(`- **${finding.severity}:** ${finding.evidence} — ${finding.impact}`);
+    if (s.security.checks?.length) lines.push("", "Reviewed: " + s.security.checks.join(", "));
   }
   lines.push("", ...usageReport(usage), "");
   return lines.join("\n");

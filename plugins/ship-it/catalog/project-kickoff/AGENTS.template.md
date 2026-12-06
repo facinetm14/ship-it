@@ -18,14 +18,15 @@ This file provides guidance to coding agents when working with code in this repo
 
 ## How to work
 
-- **The road:** `/grill-with-docs` (glossary and ADRs) → the stack ADR → `/to-prd` (the PRD is issue #1) → `/to-issues` (vertical slices) → `/implement`, one issue at a time, with `/tdd`.
+- **The road:** `grill-with-docs` (glossary and ADRs) → the stack ADR → `to-spec` (the PRD is issue #1) → `to-tickets` (vertical slices) → `implement`, one issue at a time, with `tdd`.
 - **When a domain term or rule becomes clearer,** record it in `CONTEXT.md` right away (`domain-modeling` skill). A choice that is hard to reverse, surprising, and the result of a real trade-off gets an ADR in `docs/adr/`.
 - **The stack is an ADR,** chosen from the PRD's constraints rather than habit, with the options set aside and why.
-- **Architecture:** Clean + Screaming, organised by bounded context (`$software-architect` for boundary decisions). The domain imports no library; one use case per file, named by its business verb; tests sit at the use-case seam with fakes (clock, in-memory repositories).
+- **Architecture:** Clean + Screaming, organised by bounded context (`software-architect` for boundary decisions). The domain imports no library; one use case per file, named by its business verb; tests sit at the use-case seam with fakes (clock, in-memory repositories).
 - **Issues** are vertical slices that cut across every application, with their dependencies under "Blocked by", grouped into milestones. Each carries exactly one domain label (a glossary sub-domain) plus `ready-for-agent` once triaged; no per-application labels.
 - **One command entry point** (a Makefile or its equivalent) with a `help` target; `check` runs exactly what the CI runs.
 - **Verify at the real surfaces.** Once the app runs, `.agents/skills/verify/SKILL.md` says how to start it in isolation and drive it (API calls, screens in a browser); update it whenever a run teaches something.
-- **Releases and security:** the `release-it` skill for mobile releases, the `securize-it` skill for pentests, with their reports in `docs/security/`.
+- **Releases:** the `release-it` skill for mobile releases
+- **security:** the `securize-it` skill for pentests, with their reports in `docs/security/`.
 
 ## Documentation
 

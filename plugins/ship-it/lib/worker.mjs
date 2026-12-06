@@ -1,3 +1,4 @@
+import { securityPrompt, securityResult } from "./security.mjs";
 import { awaitDecisionDetailed } from "./decision.mjs";
 import { ciResult, bucket, publishCandidate, diffSize } from "./delivery.mjs";
 import fs from "node:fs";
@@ -10,6 +11,7 @@ import { agent, acceptance, validation, findings, report } from "./agents.mjs";
 import { guidance as skillGuidance, provisionWorktree, implementationGuidance, reviewGuidance } from "./install.mjs";
 import { recordUsage, usageFor } from "./usage.mjs";
 import { writeReport } from "./report.mjs";
+import { readLocalTicket } from "./ticket-source.mjs";
 import {
   REPAIR_LIMIT,
   decisionDeadline,
@@ -32,13 +34,13 @@ export const runDir = (repo, id) => path.join(repo.store, "runs", id);
 export async function worker(
   repo,
   id,
-  { hub, invoke = agent, slot = 0, waitDecision = awaitDecisionDetailed } = {},
+  { hub, invoke = agent, slot = 0, waitDecision = awaitDecisionDetailed, source = "remote", localPath, ticketLabel } = {},
 ) {
   const dir = runDir(repo, id),
     file = path.join(dir, "state.json");
   fs.mkdirSync(dir, { recursive: true });
   const prior = fs.existsSync(file) ? read(file) : {};
-  const s = { id, stage: "start", repairs: 0, runId: id + "-" + randomUUID(), startedAt: new Date().toISOString(), ...prior };
+  const s = { id, stage: "start", repairs: 0, source, localPath, ticketLabel, runId: id + "-" + randomUUID(), startedAt: new Date().toISOString(), ...prior };
   const mark = async (stage, extra = {}) => {
     if (stage !== s.stage) console.error(`#${id} ${s.stage} → ${stage}`);
     Object.assign(s, { stage, error: null }, extra);
@@ -120,11 +122,14 @@ export async function worker(
     if (!Array.isArray(cfg.hooks?.checks) || !cfg.hooks.checks.length)
       throw Error("Configure project checks in .ship-it.json");
     const branch = "ship-it/ticket-" + id;
-    const issue = await hub.issue(id);
-    if (hasChildren(issue))
+    const issue = s.source === "local"
+      ? readLocalTicket(repo.root, s.localPath)
+      : await hub.issue(id);
+    if (s.source === "remote" && hasChildren(issue))
       throw Error("Run the child tickets with ship-it run-spec " + id);
     const criteria = acceptance(issue.body);
-    for (const dep of await prerequisites(hub, id, issue)) {
+    const deps = s.source === "remote" ? await prerequisites(hub, id, issue) : [];
+    for (const dep of deps) {
       if (!(await hub.merged(dep))) throw Error("Waiting for merge of #" + dep);
     }
     const context = JSON.stringify({
@@ -132,7 +137,7 @@ export async function worker(
       body: issue.body,
       comments: issue.comments,
     });
-    const specRef = issue.body.match(/^Parent #(\d+)$/m);
+    const specRef = s.source === "local" ? null : issue.body.match(/^Parent #(\d+)$/m);
     const parent = specRef ? await hub.issue(specRef[1]) : null;
     const briefFile = path.join(dir, "ticket-context.md");
     fs.writeFileSync(
@@ -267,7 +272,8 @@ export async function worker(
           throw Error(
             "PR exceeds 400 handwritten lines. Split the ticket or explain the indivisible change.",
           );
-        await mark("checks", {
+        await mark("secu-check", {
+          security: null,
           sha,
           sizeReason: slice.sizeReason || "",
           implementation: result,
@@ -283,11 +289,21 @@ export async function worker(
       }
       await invalidate();
       if (
+        s.stage === "secu-check" ||
         s.stage === "checks" ||
         s.stage === "validate" ||
         s.stage === "review"
       ) {
         try {
+          if (s.stage === "secu-check") {
+            const raw = await call("secu-check", securityPrompt(repo, cfg.agent, s.base, s.sha));
+            await invalidate();
+            s.security = securityResult(raw, s.sha);
+            save(path.join(dir, "security-" + s.sha + ".json"), s.security);
+            const { blocking } = reviewPolicy(s.security.findings);
+            if (blocking.length) throw new RepairRequired(JSON.stringify(blocking));
+            await mark("checks");
+          }
           if (s.stage === "checks") {
             try {
               await hooks("checks");
@@ -441,6 +457,8 @@ export async function worker(
             cfg,
             dir,
             id,
+            source: s.source,
+            localPath: s.localPath,
             issue,
           }),
         );

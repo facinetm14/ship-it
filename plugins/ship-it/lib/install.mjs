@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { read, run, save } from "./system.mjs";
 export const skills = fileURLToPath(new URL("../catalog/", import.meta.url));
 const core =
-  "grill-with-docs grilling domain-modeling to-spec to-prd to-issues retro to-tickets implement-spec ship-it implement tdd review triage".split(
+  "grill-with-docs grilling domain-modeling to-spec secu-check retro to-tickets implement-spec ship-it implement tdd review triage".split(
     " ",
   );
 const dependencies = {

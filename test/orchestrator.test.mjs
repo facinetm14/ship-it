@@ -35,6 +35,16 @@ import {
   planSpec,
 } from "../plugins/ship-it/lib/orchestrator.mjs";
 
+const cleanSecurity = { checks: ["Inspected the output writer and its caller"], findings: [] };
+
+// Existing lifecycle scenarios use a clean security review unless they exercise the gate itself.
+async function submitAndReview(r, id, raw, options) {
+  const action = await orchestrateSubmit(r, id, raw, options);
+  return action.stage === "secu-check"
+    ? orchestrateSubmit(r, id, JSON.stringify(cleanSecurity), options)
+    : action;
+}
+
 const ticketBody = "## Acceptance criteria\n- Output says ok";
 
 async function fixture({ checks = ["git diff --check"], files = {} } = {}) {
@@ -263,7 +273,7 @@ test("interactive ticket reaches the same repaired, reviewed PR as the unattende
   const mock = hubFor(r, { title: "feat(scoring): #42 présélectionner les offres" });
   cleanup(t, r);
   const submit = (payload) =>
-    orchestrateSubmit(r, "42", JSON.stringify(payload), { hub: mock.hub });
+    submitAndReview(r, "42", JSON.stringify(payload), { hub: mock.hub });
 
   let action = await orchestrateStart(r, "42", { hub: mock.hub });
   assert.equal(action.type, "delegate");
@@ -407,7 +417,7 @@ test("captured hook failures reach repair and stop at the repair limit", async (
   const mock = hubFor(r);
   cleanup(t, r);
   const submit = (payload) =>
-    orchestrateSubmit(r, "42", JSON.stringify(payload), { hub: mock.hub });
+    submitAndReview(r, "42", JSON.stringify(payload), { hub: mock.hub });
 
   let action = await orchestrateStart(r, "42", { hub: mock.hub });
   write(action.request.cwd, "lib/output", "ok");
@@ -476,7 +486,7 @@ test("configured hooks run once at each workflow boundary", async (t) => {
   cleanup(t, r);
   let action = await orchestrateStart(r, "42", { hub: mock.hub });
   write(action.request.cwd, "lib/output", "ok");
-  action = await orchestrateSubmit(
+  action = await submitAndReview(
     r,
     "42",
     JSON.stringify({
@@ -505,7 +515,7 @@ test("CI failure returns to repair before the PR becomes ready", async (t) => {
   const mock = hubFor(r, { ciResults: ["FAILURE", "SUCCESS"] });
   cleanup(t, r);
   const submit = (payload) =>
-    orchestrateSubmit(r, "42", JSON.stringify(payload), { hub: mock.hub });
+    submitAndReview(r, "42", JSON.stringify(payload), { hub: mock.hub });
 
   let action = await orchestrateStart(r, "42", { hub: mock.hub });
   write(action.request.cwd, "lib/output", "ok");
@@ -536,7 +546,7 @@ test("CI failure returns to repair before the PR becomes ready", async (t) => {
   assert.equal(state(r).repairs, 1);
   assert.equal(mock.ready(), 1);
   assert.deepEqual(mock.titles, ["fix(output): #42 Deliver output", "fix(output): #42 Deliver output"]);
-  assert.equal(state(r).usage.length, 6);
+  assert.equal(state(r).usage.length, 8);
 });
 
 test("restart reissues a pending request, applies a written result, and records timeout", async (t) => {
@@ -560,6 +570,8 @@ test("restart reissues a pending request, applies a written result, and records 
   });
   writeResultOnce(dir, implementResult);
   action = await orchestrateNext(r, "42", { hub: mock.hub });
+  assert.equal(action.request.skill, "secu-check");
+  action = await submitAndReview(r, "42", JSON.stringify(cleanSecurity), { hub: mock.hub });
   assert.equal(action.request.action, "validate");
 
   const validateRequest = action.request;
@@ -583,7 +595,7 @@ test("restart reissues a pending request, applies a written result, and records 
   const reviewRequest = action.request;
   swap(r, 42, { ...state(r), sha: "0".repeat(40) });
   await assert.rejects(
-    orchestrateSubmit(
+    submitAndReview(
       r,
       "42",
       JSON.stringify(createResult(reviewRequest, [])),
@@ -614,7 +626,7 @@ test("restart does not repeat a completed hook", async (t) => {
   cleanup(t, r);
   let action = await orchestrateStart(r, "42", { hub: mock.hub });
   write(action.request.cwd, "lib/output", "ok");
-  action = await orchestrateSubmit(
+  action = await submitAndReview(
     r,
     "42",
     JSON.stringify({
@@ -651,7 +663,7 @@ test("interactive and unattended runs produce equivalent ticket state", async (t
     hub: interactiveHub.hub,
   });
   write(action.request.cwd, "lib/output", "ok");
-  await orchestrateSubmit(
+  await submitAndReview(
     interactive.r,
     "42",
     JSON.stringify({
@@ -662,7 +674,7 @@ test("interactive and unattended runs produce equivalent ticket state", async (t
     }),
     { hub: interactiveHub.hub },
   );
-  await orchestrateSubmit(
+  await submitAndReview(
     interactive.r,
     "42",
     JSON.stringify([
@@ -670,7 +682,7 @@ test("interactive and unattended runs produce equivalent ticket state", async (t
     ]),
     { hub: interactiveHub.hub },
   );
-  action = await orchestrateSubmit(interactive.r, "42", "[]", {
+  action = await submitAndReview(interactive.r, "42", "[]", {
     hub: interactiveHub.hub,
   });
   assert.equal(action.type, "complete");
@@ -690,6 +702,7 @@ test("interactive and unattended runs produce equivalent ticket state", async (t
           files: ["lib/output"],
         });
       }
+      if (role === "secu-check") return JSON.stringify(cleanSecurity);
       if (role === "validate")
         return JSON.stringify([
           {
@@ -743,7 +756,7 @@ test("recheck resumes a resolved repair-limit run from the committed candidate",
   const mock = hubFor(r);
   cleanup(t, r);
   const submit = (payload) =>
-    orchestrateSubmit(r, "42", JSON.stringify(payload), { hub: mock.hub });
+    submitAndReview(r, "42", JSON.stringify(payload), { hub: mock.hub });
 
   let action = await orchestrateStart(r, "42", { hub: mock.hub });
   write(action.request.cwd, "lib/output", "bad");
@@ -769,6 +782,8 @@ test("recheck resumes a resolved repair-limit run from the committed candidate",
   await run(work, "git", ["commit", "-m", "human repair"]);
 
   action = await orchestrateRecheck(r, "42", { hub: mock.hub });
+  assert.equal(action.request.skill, "secu-check");
+  action = await submit(cleanSecurity);
   assert.equal(action.request.action, "validate");
   assert.equal(state(r).stage, "validate");
   assert.equal(state(r).repairs, 0);
@@ -788,7 +803,7 @@ test("a prior yes re-runs UI testing for the repaired candidate without re-promp
   const mock = hubFor(r);
   cleanup(t, r);
   const submit = (payload) =>
-    orchestrateSubmit(r, "42", JSON.stringify(payload), { hub: mock.hub });
+    submitAndReview(r, "42", JSON.stringify(payload), { hub: mock.hub });
 
   let action = await orchestrateStart(r, "42", { hub: mock.hub });
   write(action.request.cwd, "apps/front/output", "v1");
@@ -897,7 +912,7 @@ test("preflight and slice progress expose hooks, TDD evidence, and measured usag
   assert.equal(compactAction(r, await orchestrateNext(r, "42", options)).request.requestFile,
     compact.request.requestFile);
   write(action.request.cwd, "apps/front/output", "ok");
-  action = await orchestrateSubmit(r, "42", JSON.stringify(createResult(action.request, {
+  action = await submitAndReview(r, "42", JSON.stringify(createResult(action.request, {
     status: "complete",
     summary: "green slice",
     commit: "deliver output",
@@ -913,14 +928,14 @@ test("preflight and slice progress expose hooks, TDD evidence, and measured usag
   assert.equal(action.lastSlice.tdd.red, "no output");
   assert.ok(notices.some((notice) => notice.includes("committed")));
   assert.ok(notices.some((notice) => notice.includes("checks → validate")));
-  action = await orchestrateSubmit(r, "42", JSON.stringify([
+  action = await submitAndReview(r, "42", JSON.stringify([
     { criterion: 1, status: "pass", command: "test output", observed: "ok" },
   ]), options);
   assert.match(action.question, /browser validation/);
   await assert.rejects(orchestrateDecide(r, "42", { source: "timeout" }, options), /still open/);
   action = await orchestrateDecide(r, "42", { value: "no" }, options);
   assert.deepEqual(action.lastDecision, { kind: "ui", value: "no", source: "user" });
-  action = await orchestrateSubmit(r, "42", JSON.stringify(createResult(
+  action = await submitAndReview(r, "42", JSON.stringify(createResult(
     action.request, [], { usage: { input_tokens: 20, output_tokens: 30 } },
   )), options);
   assert.equal(action.type, "complete");
@@ -1023,4 +1038,30 @@ test("Claude metrics count each response once and include an unsubmitted attempt
   const root = await orchestratorMetrics(r, "finish", "ticket-42");
   assert.deepEqual(root.usage, { tokens: 82, output: 12, cached: 40, cacheWrite: 20, reasoning: 5, modelCalls: 1, input: 70 });
   assert.deepEqual(await orchestratorMetrics(r, "finish", "ticket-42"), root);
+});
+
+test("the orchestrator independently reviews the candidate and gates repair by severity", async (t) => {
+  const { r } = await fixture();
+  cleanup(t, r);
+  const opts = { hub: hubFor(r).hub };
+  const submit = (payload) => orchestrateSubmit(r, "42", JSON.stringify(payload), opts);
+  const start = await orchestrateStart(r, "42", opts);
+  write(start.request.cwd, "lib/output", "first");
+  const slice = { status: "complete", summary: "output", files: ["lib/output"], commit: "feat: output" };
+  const review = await submit({ ...slice, security: cleanSecurity });
+  assert.equal(review.request.skill, "secu-check");
+  assert.equal((await orchestrateNext(r, "42", opts)).request.requestId, review.request.requestId);
+  await assert.rejects(submit({ checks: [], findings: [] }), /inspected surfaces/);
+  const finding = { severity: "high", evidence: "Output lacks owner check", impact: "Cross-account disclosure" };
+  const repair = await submit({ ...cleanSecurity, findings: [finding] });
+  assert.equal(repair.stage, "repair");
+  assert.equal(repair.repairs, 1);
+  write(repair.request.cwd, "lib/output", "second");
+  const secondReview = await submit(slice);
+  assert.equal(secondReview.request.skill, "secu-check");
+  assert.notEqual(secondReview.candidateSha, review.candidateSha);
+  const validation = await submit({ ...cleanSecurity, findings: [{ ...finding, severity: "low" }] });
+  assert.equal(validation.stage, "validate");
+  assert.equal(state(r).security.sha, secondReview.candidateSha);
+  assert.equal(state(r).security.findings[0].severity, "low");
 });

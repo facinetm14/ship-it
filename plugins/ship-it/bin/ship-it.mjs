@@ -12,6 +12,7 @@ import { install } from "../lib/install.mjs";
 import { selectSpecs } from "../lib/policy.mjs";
 import { publish, github } from "../lib/github.mjs";
 import { worker, claim, runDir } from "../lib/worker.mjs";
+import { resolveTicket } from "../lib/ticket-source.mjs";
 import {
   orchestrateStart,
   orchestrateNext,
@@ -84,7 +85,7 @@ async function prepare(r) {
   await run(r.root, "gh", ["auth", "status"]);
 }
 const state = (r, id) => path.join(runDir(r, id), "state.json");
-async function execute(r, id, recheck) {
+async function execute(r, id, recheck, ticket = {}) {
   const lease = await claim(r, id);
   if (!lease)
     throw Error(
@@ -105,7 +106,8 @@ async function execute(r, id, recheck) {
       save(f, {
         ...s,
         sha,
-        stage: "checks",
+        stage: "secu-check",
+        security: null,
         specHash: null,
         repairs: 0,
         addressedSuggestions: [],
@@ -115,7 +117,7 @@ async function execute(r, id, recheck) {
         error: null,
       });
     }
-    await worker(r, id, { slot: lease.slot });
+    await worker(r, id, { slot: lease.slot, ...ticket });
   } finally {
     lease.release();
   }
@@ -123,7 +125,7 @@ async function execute(r, id, recheck) {
 async function main() {
   if (!command || ["--help", "help", "-h"].includes(command)) {
     console.log(
-      "ship-it init [--agent <name>] [skill...] | orchestrate preflight|start|next|ci|status|release|recheck <ticket> | orchestrate submit <ticket> <result.json> [--codex-thread <id>] | orchestrate decide <ticket> yes|no [--timeout] | orchestrate plan-spec <spec...> | run <ticket> | resume <ticket> [--recheck] | wait <ticket> | wait-spec <spec...> | status | decide <ticket> yes|no | tickets <parent> <graph.json> | run-spec <spec...>\nSpec runs accept the first three specs. Add --compact after the ticket arguments to write delegation prompts to disk and print a reference.",
+      "ship-it init [--agent <name>] [skill...] | orchestrate preflight|start|next|ci|status|release|recheck <ticket> [--source remote|local] | orchestrate submit <ticket> <result.json> [--source remote|local] [--codex-thread <id>] | orchestrate decide <ticket> yes|no [--source remote|local] [--timeout] | orchestrate plan-spec <spec...> | run <ticket> [--source remote|local] | resume <ticket> [--recheck] [--source remote|local] | wait <ticket> [--source remote|local] | wait-spec <spec...> | status | decide <ticket> yes|no [--source remote|local] | tickets <parent> <graph.json> | run-spec <spec...>\nRemote tickets are the default. For local tickets, use --source local and a ticket number or .scratch Markdown path. Spec runs accept the first three specs. Add --compact after the ticket arguments to write delegation prompts to disk and print a reference.",
     );
     console.log("Metrics: orchestrate track <ticket> <request-id> codex|claude <agent-id> | orchestrate submit <ticket> <result.json> --agent-thread <agent-id> | metrics ticket <ticket> | metrics begin <label> codex|claude <session-id> | metrics finish|show <label>");
     return;
@@ -152,12 +154,18 @@ async function main() {
       )
     )
       throw Error("Unknown orchestrate command " + (sub || ""));
-    const id = ticketId(rest[0]);
+    const sourceIndex = rest.indexOf("--source");
+    if (sourceIndex >= 0 && !["remote", "local"].includes(rest[sourceIndex + 1]))
+      throw Error("Use --source remote or --source local");
+    const target = resolveTicket(r.root, rest[0], sourceIndex >= 0 ? rest[sourceIndex + 1] : undefined);
+    const id = target.id;
     const options = {
       waitCi: rest.includes("--wait-ci"),
+      source: target.source,
+      localPath: target.localPath,
       onProgress: (message) => console.error(message),
     };
-    if (sub === "preflight") return json(orchestratePreflight(r, id));
+    if (sub === "preflight") return json(orchestratePreflight(r, id, options));
     if (sub === "start") return json(await orchestrateStart(r, id, options));
     if (sub === "next") return json(await orchestrateNext(r, id, options));
     if (sub === "ci") return json(await orchestrateCi(r, id, options));
@@ -232,8 +240,12 @@ async function main() {
     return;
   }
   if (["wait", "wait-spec"].includes(command)) {
-    if (command === "wait" && args.length !== 1) throw Error("Use wait <ticket>");
-    const ids = command === "wait" ? args.map(ticketId) : selectSpecs(args).specs;
+    const sourceIndex = args.indexOf("--source");
+    const source = sourceIndex >= 0 ? args[sourceIndex + 1] : undefined;
+    if (sourceIndex >= 0) args.splice(sourceIndex, 2);
+    if (command === "wait" && args.length !== 1) throw Error("Use wait <ticket> [--source local]");
+    const waitTarget = command === "wait" ? resolveTicket(r.root, args[0], source) : null;
+    const ids = command === "wait" ? [waitTarget.id] : selectSpecs(args).specs;
     const label = command === "wait" ? "ticket-" + ids[0] : "spec-" + ids.join("-");
     const marker = path.join(r.store, "background", label + ".json");
     if (!fs.existsSync(marker)) throw Error("No background run found for " + label);
@@ -264,8 +276,8 @@ async function main() {
     await prepare(r);
     return background(r, "spec-" + specs.join("-"), ["_schedule", ...specs]);
   }
-  const id = ticketId(args[0]);
   if (command === "tickets") {
+    const id = ticketId(args[0]);
     const release = await lock(r.store + "\0publish:" + id);
     if (!release) throw Error("Ticket publication already running");
     try {
@@ -275,12 +287,18 @@ async function main() {
     }
     return;
   }
+  const sourceIndex = args.indexOf("--source");
+  const source = sourceIndex >= 0 ? args[sourceIndex + 1] : undefined;
+  if (sourceIndex >= 0 && !["remote", "local"].includes(source))
+    throw Error("Use --source remote or --source local");
+  const target = resolveTicket(r.root, args[0], source);
+  const id = target.id;
   if (command === "decide") {
     const s = read(state(r, id));
     answer(runDir(r, id), s, args[1]);
     return;
   }
-  if (command === "_worker") return execute(r, id, args.includes("--recheck"));
+  if (command === "_worker") return execute(r, id, args.includes("--recheck"), target);
   if (["run", "resume"].includes(command)) {
     await prepare(r);
     return background(r, "ticket-" + id, ["_worker", ...args]);

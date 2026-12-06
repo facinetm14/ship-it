@@ -43,9 +43,11 @@ export async function publishCandidate({
   cfg,
   dir,
   id,
+  source = "remote",
+  localPath,
   issue,
 }) {
-  const ticket = "#" + id + " ";
+  const ticket = source === "remote" ? "#" + id + " " : "";
   const title = issue.title.trim();
   const ticketTitle = title.startsWith(ticket) ? title.slice(ticket.length) : title;
   const conventional = ticketTitle.match(conventionalSubject);
@@ -79,7 +81,7 @@ export async function publishCandidate({
     ),
   );
   const body = [
-    "Closes #" + id,
+    ...(source === "remote" ? ["Closes #" + id] : ["Local ticket: " + localPath]),
     "UI behavior test: " +
       (s.uiDecision || "skipped, no frontend changes detected"),
     ...(s.uiValidation || []).map(

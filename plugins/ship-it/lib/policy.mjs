@@ -25,6 +25,7 @@ export function repairFeedback(value, reference = "the Ship It run logs") {
 
 export function repairEvidenceReference(dir, stage, sha, fallback) {
   const name = {
+    "secu-check": "security",
     validate: "validation",
     "ui-test": "ui-validation",
     review: "review",

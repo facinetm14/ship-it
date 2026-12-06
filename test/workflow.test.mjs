@@ -174,6 +174,7 @@ test("real worktree to PR: repair, independent checkout, interrupted publication
         commit: "slice",
       });
     }
+    if (role === "secu-check") return JSON.stringify({ checks: ["output writer"], findings: [] });
     if (role === "validate") {
       assert.notEqual(cwd, work);
       const observed = fs

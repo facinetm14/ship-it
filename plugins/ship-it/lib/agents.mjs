@@ -66,7 +66,7 @@ export async function agent({ engine, cwd, dir, role, prompt, env, onUsage }) {
         "--ephemeral",
         "--json",
         "-s",
-        role === "review" ? "read-only" : "workspace-write",
+        ["review", "secu-check"].includes(role) ? "read-only" : "workspace-write",
         "-o",
         filename,
         "-",
@@ -82,6 +82,7 @@ export async function agent({ engine, cwd, dir, role, prompt, env, onUsage }) {
         [
           "-p",
           "--no-session-persistence",
+          ...(role === "secu-check" ? ["--tools", "Read,Grep,Glob,Bash", "--allowedTools", "Read", "Grep", "Glob", "Bash(git diff *)", "Bash(git show *)"] : []),
           "--permission-mode",
           "dontAsk",
           "--verbose",

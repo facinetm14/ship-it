@@ -1,3 +1,4 @@
+import { securityPrompt, securityResult, securitySchema } from "./security.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -47,6 +48,7 @@ import {
   slotForTicket,
 } from "./slots.mjs";
 import { runDir } from "./worker.mjs";
+import { readLocalTicket } from "./ticket-source.mjs";
 
 const ACTION_VERSION = 1;
 
@@ -58,6 +60,8 @@ const statePath = (repo, id) =>
 const base = (ctx) => ({
   version: ACTION_VERSION,
   ticket: ctx.id,
+  source: ctx.s.source || "remote",
+  ticketLabel: ctx.s.ticketLabel || ("#" + ctx.id),
   runId: ctx.s.runId,
   stage: ctx.s.stage,
   candidateSha: ctx.s.sha ?? null,
@@ -154,9 +158,12 @@ async function open(repo, id, { hub, jobs = 3, onProgress } = {}) {
   const s = read(file);
   s.id = id;
   s.runId ||= id + "-" + randomUUID();
+  const source = s.source || "remote";
   const cfg = config(repo);
   hub ??= await github(repo.root);
-  const issue = await hub.issue(id);
+  const issue = source === "local"
+    ? readLocalTicket(repo.root, s.localPath)
+    : await hub.issue(id);
   const criteria = acceptance(issue.body);
   const work =
     s.work || path.join(fs.realpathSync(os.tmpdir()), "ship-it-" + randomUUID());
@@ -187,6 +194,7 @@ async function open(repo, id, { hub, jobs = 3, onProgress } = {}) {
     dir,
     file,
     s,
+    source,
     cfg,
     hub,
     issue,
@@ -285,9 +293,11 @@ async function ensureSlot(ctx) {
 }
 
 async function preflight(ctx) {
-  if (hasChildren(ctx.issue))
+  if (ctx.source === "remote" && hasChildren(ctx.issue))
     throw Error("Run the child tickets with ship-it run-spec " + ctx.id);
-  const deps = await prerequisites(ctx.hub, ctx.id, ctx.issue);
+  const deps = ctx.source === "remote"
+    ? await prerequisites(ctx.hub, ctx.id, ctx.issue)
+    : [];
   const unmerged = [];
   for (const dep of deps)
     if (!(await ctx.hub.merged(dep))) unmerged.push(String(dep));
@@ -311,7 +321,7 @@ async function initialize(ctx) {
     body: issue.body,
     comments: issue.comments,
   });
-  const specRef = issue.body.match(/^Parent #(\d+)$/m);
+  const specRef = s.source === "local" ? null : issue.body.match(/^Parent #(\d+)$/m);
   const parent = specRef ? await hub.issue(specRef[1]) : null;
   const briefFile = path.join(dir, "ticket-context.md");
   fs.writeFileSync(
@@ -471,10 +481,11 @@ async function applyImplementation(ctx, result) {
     throw Error(
       "PR exceeds 400 handwritten lines. Split the ticket or explain the indivisible change.",
     );
-  await mark(ctx, "checks", {
+  await mark(ctx, "secu-check", {
     sha,
     sizeReason: slice.sizeReason || "",
     implementation: combined,
+    security: null,
     review: null,
     validation: null,
     uiDecision: ctx.s.uiDecision || null,
@@ -601,6 +612,15 @@ async function applyResult(ctx, result, { agentThread, codexThread } = {}) {
   }, result.requestId);
   if (ctx.s.stage === "implement" || ctx.s.stage === "repair")
     return applyImplementation(ctx, result);
+  if (ctx.s.stage === "secu-check") {
+    await invalidate(ctx);
+    const security = securityResult(result.payload, ctx.s.sha);
+    ctx.s.security = security;
+    save(path.join(ctx.dir, "security-" + ctx.s.sha + ".json"), security);
+    const { blocking } = reviewPolicy(security.findings);
+    if (blocking.length) return markRepair(ctx, JSON.stringify(blocking));
+    return mark(ctx, "checks");
+  }
   if (ctx.s.stage === "validate") return applyValidation(ctx, result);
   if (ctx.s.stage === "ui-test") return applyUiTest(ctx, result);
   if (ctx.s.stage === "review") return applyReview(ctx, result);
@@ -815,6 +835,14 @@ async function drive(ctx, { waitCi = false } = {}) {
       }
       return issueImplementation(ctx);
     }
+    if (ctx.s.stage === "secu-check") {
+      await invalidate(ctx);
+      return issueRequest(ctx, {
+        action: "secu-check", role: "secu-check", skill: "secu-check", cwd: ctx.work,
+        prompt: securityPrompt(ctx.repo, ctx.cfg.agent, ctx.s.base, ctx.s.sha),
+        resultSchema: securitySchema,
+      });
+    }
     if (ctx.s.stage === "checks") {
       try {
         await runHooks(ctx, "checks", ctx.work);
@@ -858,6 +886,8 @@ async function drive(ctx, { waitCi = false } = {}) {
         cfg: ctx.cfg,
         dir: ctx.dir,
         id: ctx.id,
+        source: ctx.source,
+        localPath: ctx.s.localPath,
         issue: ctx.issue,
       });
       await mark(ctx, "ci", published);
@@ -914,6 +944,9 @@ export async function orchestrateStart(repo, id, options = {}) {
       runId: id + "-" + randomUUID(),
       startedAt: new Date().toISOString(),
       stage: "start",
+      source: options.source || "remote",
+      localPath: options.localPath,
+      ticketLabel: options.localPath || ("#" + id),
       repairs: 0,
       attempt: 0,
       hookProgress: {},
@@ -1039,7 +1072,8 @@ export async function orchestrateRecheck(repo, id, options = {}) {
       throw Error("Commit the repaired behavior before rechecking");
     Object.assign(ctx.s, {
       sha,
-      stage: "checks",
+      stage: "secu-check",
+      security: null,
       specHash: null,
       repairs: 0,
       addressedSuggestions: [],
@@ -1058,7 +1092,7 @@ export async function orchestrateRecheck(repo, id, options = {}) {
   });
 }
 
-export function orchestratePreflight(repo, id) {
+export function orchestratePreflight(repo, id, { source = "remote", localPath } = {}) {
   const cfg = config(repo);
   const file = statePath(repo, id);
   const state = fs.existsSync(file) ? read(file) : {};
@@ -1066,10 +1100,12 @@ export function orchestratePreflight(repo, id) {
     version: ACTION_VERSION,
     type: "preflight",
     ticket: String(id),
+    source: state.source || source,
+    ticketLabel: state.ticketLabel || localPath || ("#" + id),
     worktree: state.work || fs.realpathSync(os.tmpdir()),
     gitMetadata: path.dirname(repo.store),
     hooks: cfg.hooks,
-    github: ["Read ticket and checks", "Push the ticket branch", "Create or update its pull request"],
+    remoteRepository: ["Read the ticket from its selected source", "Push the ticket branch", "Create or update its pull request"],
     optional: ["Start project services and run browser validation if requested"],
   };
 }

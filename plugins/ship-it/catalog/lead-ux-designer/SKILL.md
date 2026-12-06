@@ -19,6 +19,10 @@ Honor explicit theme and platform requests. For a series of polished mockups wit
 
 ## Design the screens
 
+Start from the product, its audience, and the task. Inspect the existing product, brand assets, language, and domain conventions before choosing a visual direction. State a short design rationale tied to those findings, then make the result feel specific to this product rather than interchangeable with a generic SaaS template.
+
+Avoid defaulting to familiar AI-generated patterns or AI slop: oversized gradient hero panels, decorative glass cards, arbitrary floating badges, generic dashboard grids, stock icon rows, vague marketing copy, and repeated rounded-card layouts. Use any of these only when the product's identity or user task gives them a clear reason. Prefer product-specific content, hierarchy, interaction details, and visual motifs over decoration. Do not invent a brand; when evidence is sparse, choose a restrained direction and label the assumptions.
+
 Use the existing brand, typography, and semantic tokens. For a new system, define only the colors, type scale, spacing, and components used by the screens. A neutral near-black surface is a fallback for a new dark theme. Share tokens across views and express theme variants with CSS variables and `prefers-color-scheme`.
 
 Use credible labels, values, and dates, with a clear primary action. Choose loading, empty, error, and success states according to the task. For data-heavy views, account for filtering, slow responses, and which columns or actions stay available on a narrow screen. Use semantic controls, visible keyboard focus, WCAG 2.2 AA contrast, and text cues for status. Aim for touch targets of at least 44×44 CSS pixels.
@@ -42,6 +46,8 @@ node <skill-path>/scripts/capture-mockups.mjs \
 Use `--themes dark` for dark only or `--themes light,dark` for paired exports. The script captures each top-level HTML file in each selected theme. Filenames containing `mobile` use a 390×844 CSS-pixel viewport at 3× scale. Other filenames use 1440×900 at 2×. Captures include the full page. If the brief specifies exact image dimensions, check the exported pixels as well as the CSS viewport. PNG is the default. Use `--format jpg --quality 90` for JPEG.
 
 ## Verify and deliver
+
+Before handoff, hide the logo and product name. Identify the task a user can recognize from the hierarchy, controls and sample data. If the screen could pass for an unrelated product, revise the weakest of those choices. For example, a dispatch screen should make the next unassigned delivery and its deadline visible at a glance.
 
 Open every requested image and check the theme, layout, legibility, clipping, icons, and data at its intended viewport. For an interactive prototype, reopen the delivered HTML from its final location, exercise the primary task and relevant recovery path, and check keyboard focus and error feedback. Correct issues and repeat the affected checks. Report any checks you could not perform.
 
