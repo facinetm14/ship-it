@@ -24,7 +24,12 @@ claude plugin marketplace add https://github.com/facinetm14/ship-it.git
 claude plugin install ship-it@facinetm14
 ```
 
-**OpenCode:** clone this repo and run `node /path/to/ship-it/plugins/ship-it/bin/ship-it.mjs init --agent opencode` from your project.
+**OpenCode**
+```sh
+git clone https://github.com/facinetm14/ship-it.git "$HOME/ship-it"
+# Run from your project directory
+node "$HOME/ship-it/plugins/ship-it/bin/ship-it.mjs" init --agent opencode
+```
 
 ## Run
 
