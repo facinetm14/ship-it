@@ -46,16 +46,9 @@ Clone the Ship It repository. [Repository](https://github.com/facinetm14/ship-it
 
 ## Workflow
 
-![Ship It workflow: approved scope, optional QA recipe, implementation and validation, review, draft PR and configured CI; proof on the exact commit permits readiness](docs/workflow.svg)
+![Approved ticket → Plan QA → Implement → Verify → PR ready. If verification fails, fix and verify again.](docs/workflow.svg)
 
-**With `qaRecipe: true`, in either run mode:**
-
-1. **Before implementation, `qa-plan`.** The QA skill uses the questioning part of `grill-with-docs` against the approved spec and base checkout. Ship It saves `recette-qa.md` outside the candidate worktree, linking scenarios to acceptance criteria and recording observable expected results. A material ambiguity blocks the stage with a question. The implementer sees the fixed recipe for TDD.
-2. **After independent validation, `qa-run`.** A separate QA role replays the same recipe on the exact candidate before review, including Playwright where applicable. A functional failure goes to bounded repair; an unverified result blocks the ticket. Repairs use the same recipe.
-
-**After review**, Ship It opens or updates the draft PR and waits for configured CI. If `browserQa` is enabled, the configured workflow, job and Playwright step must succeed on the exact PR head commit. A failed Playwright step goes to bounded repair; missing, skipped or timed-out evidence does not make the PR ready. A human still decides whether to merge. Ticket reports are saved in `.ship-it/artifact/`.
-
-If neither option is enabled, the existing workflow is unchanged. For detected UI changes, the legacy browser check is optional; no answer within two minutes is recorded as no.
+QA planning is opt-in. A human decides whether to merge. [QA setup and details](docs/browser-qa-plan.md).
 
 ## QA setup
 
