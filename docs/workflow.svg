@@ -1,65 +1,32 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="920" height="860" viewBox="0 0 920 860" role="img" aria-labelledby="title description">
-  <title id="title">Ship It delivery and optional QA workflow</title>
-  <desc id="description">After scope approval, optional QA planning freezes a recipe before implementation and pauses for material ambiguities. The implementer uses the recipe for TDD. After checks and validation, optional QA replay verifies the fixed recipe on the candidate before review. Legacy browser testing remains optional for UI changes when neither QA option is active. Review publishes a draft. Required Playwright CI evidence must match the exact PR head. A functional failure triggers bounded repair. Absent or unusable evidence cannot promote a draft. A human decides whether to merge.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="360" height="355" viewBox="0 0 360 355" role="img" aria-labelledby="title description">
+  <title id="title">Ship It workflow</title>
+  <desc id="description">Approved ticket, plan QA if enabled, implement, verify, then mark the PR ready. A failed verification sends the work back for a fix.</desc>
   <defs>
     <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto" markerUnits="strokeWidth">
-      <path d="M0 0 7 3.5 0 7Z" fill="#8296ab"/>
+      <path d="M0 0 7 3.5 0 7Z" fill="#89a2bc"/>
     </marker>
-    <marker id="loop-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto" markerUnits="strokeWidth">
-      <path d="M0 0 7 3.5 0 7Z" fill="#ffb772"/>
-    </marker>
-    <style>
-      text { font-family: system-ui, sans-serif; fill: #f0f4f8 }
-      .node { fill: #212a39; stroke: #46596f; stroke-width: 1.5 }
-      .label { font-size: 15px; font-weight: 650 }
-      .detail { font-size: 12.5px; fill: #c1ccda }
-      .headline { font-size: 22px; font-weight: 680 }
-      .edge, .optional, .loop { fill: none; stroke-width: 1.8 }
-      .edge, .optional { stroke: #8296ab; marker-end: url(#arrow) }
-      .optional { stroke-dasharray: 5 5 }
-      .loop { stroke: #ffb772; marker-end: url(#loop-arrow) }
-    </style>
   </defs>
-  <rect x="1" y="1" width="918" height="858" rx="18" fill="#141b25"/>
-  <text x="26" y="35" class="headline">Ship It delivery</text>
-  <text x="26" y="54" class="detail">Solid: delivery and configured QA · dashed: optional or legacy path</text>
-
-  <g><rect x="285" y="70" width="350" height="49" rx="10" class="node"/><text x="460" y="91" text-anchor="middle" class="label">Approved ticket / spec</text><text x="460" y="109" text-anchor="middle" class="detail">Observable acceptance criteria</text></g>
-  <g><rect x="285" y="154" width="350" height="65" rx="10" class="node"/><text x="460" y="175" text-anchor="middle" class="label">qa-plan · when qaRecipe is enabled</text><text x="460" y="193" text-anchor="middle" class="detail">Use grill-with-docs against approved scope</text><text x="460" y="210" text-anchor="middle" class="detail">Freeze recette-qa.md</text></g>
-  <g><rect x="681" y="154" width="220" height="65" rx="10" class="node"/><text x="791" y="175" text-anchor="middle" class="label">Material ambiguity?</text><text x="791" y="193" text-anchor="middle" class="detail">Pause and ask for the</text><text x="791" y="210" text-anchor="middle" class="detail">missing product decision</text></g>
-  <g><rect x="285" y="251" width="350" height="51" rx="10" class="node"/><text x="460" y="272" text-anchor="middle" class="label">Implement the ticket with TDD</text><text x="460" y="290" text-anchor="middle" class="detail">The recipe is visible to the implementer</text></g>
-  <g><rect x="285" y="330" width="350" height="51" rx="10" class="node"/><text x="460" y="351" text-anchor="middle" class="label">Run checks and independent validation</text><text x="460" y="369" text-anchor="middle" class="detail">Security findings can require repair</text></g>
-  <g><rect x="285" y="412" width="350" height="65" rx="10" class="node"/><text x="460" y="433" text-anchor="middle" class="label">qa-run · when qaRecipe is enabled</text><text x="460" y="451" text-anchor="middle" class="detail">Replay the recipe on this candidate</text><text x="460" y="468" text-anchor="middle" class="detail">Use Playwright for browser scenarios</text></g>
-  <g><rect x="681" y="401" width="220" height="82" rx="10" class="node"/><text x="791" y="422" text-anchor="middle" class="label">Legacy browser check</text><text x="791" y="440" text-anchor="middle" class="detail">Optional for UI changes when</text><text x="791" y="457" text-anchor="middle" class="detail">neither QA option is enabled</text><text x="791" y="474" text-anchor="middle" class="detail">No answer within 2 min = no</text></g>
-  <g><rect x="681" y="511" width="220" height="51" rx="10" class="node"/><text x="791" y="532" text-anchor="middle" class="label">QA replay unverified</text><text x="791" y="550" text-anchor="middle" class="detail">Blocked before PR publication</text></g>
-  <g><rect x="29" y="502" width="210" height="65" rx="10" class="node"/><text x="134" y="523" text-anchor="middle" class="label">Functional failure</text><text x="134" y="541" text-anchor="middle" class="detail">Bounded repair with evidence</text><text x="134" y="558" text-anchor="middle" class="detail">Reuse the frozen recipe</text></g>
-  <g><rect x="285" y="511" width="350" height="51" rx="10" class="node"/><text x="460" y="532" text-anchor="middle" class="label">Review</text><text x="460" y="550" text-anchor="middle" class="detail">Repair blocking findings</text></g>
-  <g><rect x="285" y="590" width="350" height="45" rx="10" class="node"/><text x="460" y="611" text-anchor="middle" class="label">Open or update the draft PR</text></g>
-  <g><rect x="285" y="665" width="350" height="65" rx="10" class="node"/><text x="460" y="686" text-anchor="middle" class="label">Configured CI on the exact PR head</text><text x="460" y="704" text-anchor="middle" class="detail">With browserQa: workflow, job and</text><text x="460" y="721" text-anchor="middle" class="detail">Playwright step must succeed</text></g>
-  <g><rect x="681" y="665" width="220" height="65" rx="10" class="node"/><text x="791" y="686" text-anchor="middle" class="label">Required proof unavailable?</text><text x="791" y="704" text-anchor="middle" class="detail">Wait for evidence or block</text><text x="791" y="721" text-anchor="middle" class="detail">Keep the PR in draft</text></g>
-  <g><rect x="285" y="763" width="350" height="50" rx="10" class="node"/><text x="460" y="784" text-anchor="middle" class="label">PR ready</text><text x="460" y="802" text-anchor="middle" class="detail">A human decides whether to merge</text></g>
-  <path class="edge" d="M460 119V151"/>
-  <text class="detail" x="468" y="139" text-anchor="start">opt in</text>
-  <path class="edge" d="M635 186H678"/>
-  <path class="edge" d="M460 219V248"/>
-  <path class="optional" d="M285 100H268V276H282"/>
-  <text class="detail" x="257" y="147" text-anchor="end">no recipe</text>
-  <path class="edge" d="M460 302V327"/>
-  <path class="edge" d="M460 381V409"/>
-  <path class="optional" d="M635 355H790V398"/>
-  <path class="optional" d="M790 483V493H641V536H638"/>
-  <path class="optional" d="M285 355H267V537H282"/>
-  <text class="detail" x="258" y="390" text-anchor="end">no replay</text>
-  <path class="edge" d="M460 477V508"/>
-  <path class="edge" d="M635 450H654V536H678"/>
-  <path class="loop" d="M285 458H250V533H242"/>
-  <path class="loop" d="M285 551H242"/>
-  <path class="loop" d="M285 700H248V550H242"/>
-  <path class="loop" d="M29 533H18V284H282"/>
-  <path class="edge" d="M460 562V587"/>
-  <path class="edge" d="M460 635V662"/>
-  <path class="edge" d="M635 697H678"/>
-  <path class="edge" d="M460 730V760"/>
-  <text class="detail" x="471" y="751" text-anchor="start">required checks passed</text>
-  <text class="detail" x="26" y="839" text-anchor="start">Up to three independent tickets run in isolated worktrees. Human merges release dependent tickets.</text>
+  <rect x="1" y="1" width="358" height="353" rx="18" fill="#161f2b"/>
+  <g fill="#25364b" stroke="#526d88" stroke-width="1.25">
+    <rect x="35" y="20" width="226" height="46" rx="11"/>
+    <rect x="35" y="87" width="226" height="46" rx="11"/>
+    <rect x="35" y="154" width="226" height="46" rx="11"/>
+    <rect x="35" y="221" width="226" height="46" rx="11"/>
+    <rect x="35" y="288" width="226" height="46" rx="11"/>
+  </g>
+  <g fill="#f3f7fb" font-family="system-ui, sans-serif" font-size="18" font-weight="600" text-anchor="middle">
+    <text x="148" y="49">Approved ticket</text>
+    <text x="148" y="116">Plan QA</text>
+    <text x="148" y="183">Implement</text>
+    <text x="148" y="250">Verify</text>
+    <text x="148" y="317">PR ready</text>
+  </g>
+  <g fill="none" stroke="#89a2bc" stroke-width="1.8" marker-end="url(#arrow)">
+    <path d="M148 66v17"/>
+    <path d="M148 133v17"/>
+    <path d="M148 200v17"/>
+    <path d="M148 267v17"/>
+    <path d="M261 244h33q12 0 12-12v-43q0-12-12-12h-29"/>
+  </g>
+  <text x="321" y="216" fill="#d2dfec" font-family="system-ui, sans-serif" font-size="14">Fix</text>
 </svg>
