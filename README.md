@@ -4,7 +4,7 @@ Turn approved tickets into pull requests with coding agents, review, and CI.
 
 ## Workflow
 
-![Approved ticket → Plan QA (optional) → Implement → Verify → PR ready. Failed checks loop back to implementation.](docs/workflow.svg)
+![Approved ticket → Plan QA (optional) → Implement → Verify (code review, optional QA and Playwright if required) → PR ready. Failed checks loop back to implementation.](docs/workflow.svg)
 
 1. **Implement:** Write a failing test for the expected behavior, make it pass, then refactor with tests green.
 2. **Verify:** Run the configured checks and review the diff independently. If QA is enabled, a separate agent replays the same recipe. If browser QA is required, Playwright must pass in CI on the exact PR commit.
