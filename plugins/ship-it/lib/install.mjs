@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { read, run, save } from "./system.mjs";
 export const skills = fileURLToPath(new URL("../catalog/", import.meta.url));
 const core =
-  "grill-with-docs grilling domain-modeling to-spec secu-check retro to-tickets implement-spec ship-it implement tdd review triage".split(
+  "grill-with-docs grilling domain-modeling to-spec secu-check retro to-tickets implement-spec ship-it implement qa tdd review triage".split(
     " ",
   );
 const dependencies = {
@@ -40,7 +40,9 @@ export function guidance(repo, agent, name) {
     if (!fs.existsSync(file)) continue;
     const content = fs.readFileSync(file, "utf8");
     // Inline generated relays for isolated agents, while honoring custom entries verbatim.
-    if (file === entry && content.slice(content.indexOf("\n---\n") + 5) === relayBody(path.dirname(entry), local))
+    const relay = content.replace(/\r\n/g, "\n").match(/^---\n[\s\S]*?\n---\n/);
+    if (file === entry && relay &&
+        content.replace(/\r\n/g, "\n").slice(relay[0].length) === relayBody(path.dirname(entry), local))
       continue;
     return `Skill source: ${file}. Resolve relative references from its directory. Look up dependent skills under ${entries}.\n` + content;
   }

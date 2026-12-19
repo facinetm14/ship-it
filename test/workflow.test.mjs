@@ -5,7 +5,7 @@ import os from "node:os";
 import fs from "node:fs";
 import { repo as getRepo, run, read, save } from "../plugins/ship-it/lib/system.mjs";
 import { validateGraph } from "../plugins/ship-it/lib/github.mjs";
-import { install } from "../plugins/ship-it/lib/install.mjs";
+import { install, implementationGuidance } from "../plugins/ship-it/lib/install.mjs";
 import { worker, claim, runDir } from "../plugins/ship-it/lib/worker.mjs";
 import { ciResult, diffSize } from "../plugins/ship-it/lib/delivery.mjs";
 import { validation, acceptance, findings } from "../plugins/ship-it/lib/agents.mjs";
@@ -366,4 +366,14 @@ test("reinitializing refreshes managed skills and preserves custom edits", (t) =
   install(r);
   assert.match(fs.readFileSync(shipIt, "utf8"), /orchestrate preflight/);
   assert.equal(fs.readFileSync(custom, "utf8"), "project-specific implementer");
+});
+
+test("generated CRLF skill relays inline the catalog instead of the relay", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ship-it-crlf-relay-"));
+  t.after(() => fs.rmSync(root, { force: true, recursive: true }));
+  const r = { root, config: path.join(root, ".ship-it.json") };
+  install(r);
+  const relay = path.join(root, ".agents", "skills", "tdd", "SKILL.md");
+  fs.writeFileSync(relay, fs.readFileSync(relay, "utf8").replace(/\r?\n/g, "\r\n"));
+  assert.match(implementationGuidance(r, "codex"), /Run one cycle/);
 });

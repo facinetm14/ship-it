@@ -41,7 +41,7 @@ export function run(
   cwd,
   executable,
   args,
-  { input, env, log, onLine, shell = false } = {},
+  { input, env, log, onLine, signal, shell = false } = {},
 ) {
   return new Promise((resolve, reject) => {
     const [program, ...prefix] =
@@ -54,6 +54,7 @@ export function run(
       cwd,
       env: { ...process.env, ...env },
       shell,
+      signal,
       windowsHide: true,
     });
     let stdout = "",

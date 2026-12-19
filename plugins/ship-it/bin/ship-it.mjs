@@ -4,6 +4,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { read, save, repo, run, ticketId, lock } from "../lib/system.mjs";
+import { qaRecipeEnabled } from "../lib/qa-recipe.mjs";
+import { browserQaPolicy } from "../lib/browser-qa.mjs";
 import { schedule } from "../lib/schedule.mjs";
 import { answer } from "../lib/decision.mjs";
 import { writeReport } from "../lib/report.mjs";
@@ -81,6 +83,8 @@ async function prepare(r) {
     c.generated.some((p) => typeof p !== "string" || !p.trim())
   )
     throw Error("Set generated to an array of repo-relative paths");
+  browserQaPolicy(c.browserQa);
+  qaRecipeEnabled(c.qaRecipe);
   await run(r.root, c.agent, ["--version"]);
   await run(r.root, "gh", ["auth", "status"]);
 }

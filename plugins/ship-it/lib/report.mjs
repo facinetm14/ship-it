@@ -19,9 +19,17 @@ function render(s, usage) {
     "",
     `- **Status:** ${s.stage}${s.error ? ` — ${s.error}` : ""}`,
     `- **Pull request:** ${s.pr || "Not created"}`,
-    `- **UI behavior test:** ${decisionText(s.uiDecision, s.uiDecisionSource)}`,
+    `- **UI behavior test:** ${s.browserQaPolicy ? "Required in GitHub Actions" : decisionText(s.uiDecision, s.uiDecisionSource)}`,
     `- **UI result:** ${
-      s.uiDecision === "yes"
+      s.browserQaPolicy
+        ? (s.browserQaEvidence?.sha === s.sha && s.browserQaEvidence
+          ? [
+              s.browserQaEvidence.status + ": " + s.browserQaEvidence.reason,
+              "commit `" + s.browserQaEvidence.sha + "`",
+              s.browserQaEvidence.url ? "[GitHub Actions evidence](" + s.browserQaEvidence.url + ")" : "",
+            ].filter(Boolean).join(" · ")
+          : "Waiting for candidate evidence")
+        : s.uiDecision === "yes"
         ? s.uiValidation?.map((r) => `${r.status}: ${r.observed}`).join("; ") || "Requested; no result recorded"
         : s.uiDecision === "no"
           ? "Skipped"
@@ -32,6 +40,12 @@ function render(s, usage) {
               : "Skipped (no frontend change detected)"
     }`,
   ];
+  if (s.qaRecipeEnabled) {
+    lines.push("- **QA recipe:** " + (s.qaRecipe ? "`recette-qa.md` in the ticket run directory" : "Not framed yet"));
+    if (s.qaResults && s.qaResults.sha === s.sha)
+      for (const row of s.qaResults.rows)
+        lines.push(`  - S${row.criterion}: ${row.status} — ${row.observed} (${row.command})`);
+  }
   if (s.optional?.length || s.feedback) {
     lines.push(
       `- **Optional review fixes:** ${

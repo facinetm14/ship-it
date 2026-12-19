@@ -1,3 +1,5 @@
+import { approvedRecipe, assertQaReplay, assertRecipe, qaPlanSchema, qaPlanningPrompt, qaRecipeEnabled, qaReplayPrompt, qaReplayResult, qaRunSchema, recipePath, writeRecipe } from "./qa-recipe.mjs";
+import { assertProtectedQa, browserQaPolicy, browserQaResult, qaPollDelay } from "./browser-qa.mjs";
 import { securityPrompt, securityResult, securitySchema } from "./security.mjs";
 import fs from "node:fs";
 import os from "node:os";
@@ -135,6 +137,8 @@ function config(repo) {
     cfg.generated.some((p) => typeof p !== "string" || !p.trim())
   )
     throw Error("Set generated to an array of repo-relative paths");
+  browserQaPolicy(cfg.browserQa);
+  qaRecipeEnabled(cfg.qaRecipe);
   return cfg;
 }
 
@@ -160,6 +164,14 @@ async function open(repo, id, { hub, jobs = 3, onProgress } = {}) {
   s.runId ||= id + "-" + randomUUID();
   const source = s.source || "remote";
   const cfg = config(repo);
+  if (s.browserQaPolicy === undefined) {
+    s.browserQaPolicy = browserQaPolicy(cfg.browserQa);
+    save(file, s);
+  }
+  if (s.qaRecipeEnabled === undefined) {
+    s.qaRecipeEnabled = s.stage === "start" && qaRecipeEnabled(cfg.qaRecipe);
+    save(file, s);
+  }
   hub ??= await github(repo.root);
   const issue = source === "local"
     ? readLocalTicket(repo.root, s.localPath)
@@ -340,6 +352,8 @@ async function initialize(ctx) {
         ),
     )
     .digest("hex");
+  if (s.stage === "qa-plan" && s.specHash && s.specHash !== specHash)
+    await mark(ctx, "qa-plan", { specHash, title: issue.title });
   if (s.specHash && s.specHash !== specHash)
     throw Error(
       "Ticket or approved spec changed. Confirm the new scope and run orchestrate recheck.",
@@ -370,8 +384,9 @@ async function initialize(ctx) {
   await provisionWorktree(ctx.repo, work);
   fs.mkdirSync(env.SHIP_IT_DATA, { recursive: true });
   if (s.stage === "start") {
+    if (s.qaRecipeEnabled && !s.qaRecipe) ctx.onProgress?.(`#${id} No QA recipe yet. Ship It will prepare one before coding.`);
     await runHooks(ctx, "setup", work);
-    await mark(ctx, "implement");
+    await mark(ctx, s.qaRecipeEnabled ? "qa-plan" : "implement");
   }
   return null;
 }
@@ -387,10 +402,10 @@ async function cleanupSandbox(ctx) {
   save(ctx.file, ctx.s);
 }
 
-async function createSandbox(ctx, prefix) {
+async function createSandbox(ctx, prefix, sha = ctx.s.sha) {
   if (!ctx.s.sandbox || !fs.existsSync(ctx.s.sandbox)) {
     const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-    await ctx.git("worktree", "add", "--detach", sandbox, ctx.s.sha);
+    await ctx.git("worktree", "add", "--detach", sandbox, sha);
     ctx.s.sandbox = sandbox;
     save(ctx.file, ctx.s);
   }
@@ -522,7 +537,11 @@ async function applyValidation(ctx, result) {
     await markRepair(ctx, JSON.stringify(failures));
     return;
   }
-  const uiChanged = await ctx.frontendChanged();
+  if (ctx.s.qaRecipeEnabled) {
+    await mark(ctx, "qa-run", { validation: rows });
+    return;
+  }
+  const uiChanged = !ctx.s.browserQaPolicy && await ctx.frontendChanged();
   if (uiChanged && !ctx.s.uiDecision) {
     await mark(ctx, "ui-decision", {
       validation: rows,
@@ -534,6 +553,47 @@ async function applyValidation(ctx, result) {
   } else {
     await mark(ctx, "review", { validation: rows });
   }
+}
+
+async function checkQaSandbox(ctx, sha) {
+  if (!ctx.s.sandbox) throw Error("Missing QA sandbox");
+  try {
+    if ((await run(ctx.s.sandbox, "git", ["rev-parse", "HEAD"])) !== sha ||
+        (await run(ctx.s.sandbox, "git", ["status", "--porcelain", "--untracked-files=no"])))
+      throw Error("QA agent changed the isolated checkout");
+  } finally {
+    await cleanupSandbox(ctx);
+  }
+}
+
+async function stopQa(ctx, reason) {
+  releaseSlot(ctx.repo, ctx.id);
+  ctx.s.slot = null;
+  await mark(ctx, ctx.s.stage, { error: reason });
+  return { blocked: true };
+}
+
+async function applyQaPlan(ctx, result) {
+  const recipe = approvedRecipe(result.payload, ctx.criteria, ctx.s);
+  await checkQaSandbox(ctx, ctx.s.base);
+  if (recipe.question) return stopQa(ctx, recipe.question);
+  writeRecipe(ctx.dir, recipe);
+  await mark(ctx, "implement", { qaRecipe: recipe });
+}
+
+async function applyQaRun(ctx, result) {
+  assertRecipe(ctx.dir, ctx.s);
+  const rows = qaReplayResult(result.payload, ctx.s);
+  if (Array.isArray(result.actions))
+    verifyActions(JSON.stringify(rows), new Set(result.actions));
+  await checkQaSandbox(ctx, ctx.s.sha);
+  ctx.s.qaResults = { sha: ctx.s.sha, rows };
+  if (rows.some((r) => r.status === "fail"))
+    return markRepair(ctx, "QA recipe failed: " + JSON.stringify(rows));
+  if (rows.some((r) => r.status === "unverified"))
+    return stopQa(ctx, "QA recipe unverified: " + rows.filter((r) => r.status === "unverified")
+      .map((r) => "S" + r.criterion + ": " + r.observed).join("; "));
+  await mark(ctx, "review");
 }
 
 async function applyUiTest(ctx, result) {
@@ -621,6 +681,8 @@ async function applyResult(ctx, result, { agentThread, codexThread } = {}) {
     if (blocking.length) return markRepair(ctx, JSON.stringify(blocking));
     return mark(ctx, "checks");
   }
+  if (ctx.s.stage === "qa-plan") return applyQaPlan(ctx, result);
+  if (ctx.s.stage === "qa-run") return applyQaRun(ctx, result);
   if (ctx.s.stage === "validate") return applyValidation(ctx, result);
   if (ctx.s.stage === "ui-test") return applyUiTest(ctx, result);
   if (ctx.s.stage === "review") return applyReview(ctx, result);
@@ -662,6 +724,7 @@ async function issueImplementation(ctx) {
       "Repair limit reached. Resolve in the worktree and resume --recheck.",
       "ship-it orchestrate recheck " + ctx.id,
     );
+  assertRecipe(ctx.dir, ctx.s);
   const guidance = implementationGuidance(ctx.repo, ctx.cfg.agent);
   ctx.s.requestHead = await ctx.head();
   save(ctx.file, ctx.s);
@@ -672,7 +735,9 @@ async function issueImplementation(ctx) {
     cwd: ctx.work,
     prompt: implementationPrompt({
       guidance,
-      brief: ctx.brief,
+      brief: ctx.brief + (ctx.s.qaRecipeEnabled
+        ? "\nRead the fixed QA recipe at " + recipePath(ctx.dir) + " for TDD examples; never adjust its acceptance assertions."
+        : ""),
       contextFile: implementationContext(ctx.dir, ctx.s),
     }),
     resultSchema: implementationSchema,
@@ -689,6 +754,31 @@ async function issueValidation(ctx) {
     prompt: validationPrompt({ brief: ctx.brief, criteria: ctx.criteria }),
     resultSchema:
       '[{"criterion":1,"status":"pass"|"fail"|"unverified","command":"actual command or MCP tool","observed":"result"}]',
+  });
+}
+
+async function issueQaPlan(ctx) {
+  const sandbox = await createSandbox(ctx, "ship-it-qa-plan-", ctx.s.base);
+  return issueRequest(ctx, {
+    action: "qa-plan", role: "qa-plan", skill: "qa", cwd: sandbox,
+    prompt: qaPlanningPrompt({
+      brief: ctx.brief,
+      criteria: ctx.criteria,
+      guidance: skillGuidance(ctx.repo, ctx.cfg.agent, "qa"),
+      grill: skillGuidance(ctx.repo, ctx.cfg.agent, "grill-with-docs"),
+      browserAvailable: Boolean(ctx.s.browserQaPolicy),
+    }),
+    resultSchema: qaPlanSchema,
+  });
+}
+
+async function issueQaRun(ctx) {
+  const prompt = qaReplayPrompt(ctx.dir, ctx.s, skillGuidance(ctx.repo, ctx.cfg.agent, "qa"));
+  const sandbox = await createSandbox(ctx, "ship-it-qa-run-");
+  await runHooks(ctx, "setup", sandbox);
+  return issueRequest(ctx, {
+    action: "qa-run", role: "qa-run", skill: "qa", cwd: sandbox,
+    prompt, resultSchema: qaRunSchema,
   });
 }
 
@@ -729,6 +819,17 @@ async function pollCi(ctx, { wait = false } = {}) {
       await ctx.hub.gh("pr", "view", ctx.s.pr, "--json", "headRefOid,isDraft"),
     );
     if (detail.headRefOid !== ctx.s.sha) throw Error("Remote PR head changed");
+    await assertProtectedQa(ctx.git, ctx.s);
+    const qa = await browserQaResult(ctx.hub, ctx.s);
+    if (qa) {
+      await mark(ctx, "ci", { browserQaEvidence: qa });
+      if (qa.status === "pending") {
+        if (!wait) return { status: "pending", checks: [qa], qa };
+        await sleep(qaPollDelay(ctx.s));
+        continue;
+      }
+      if (qa.status !== "passed") return { status: qa.status, checks: [qa], qa };
+    }
     const names = ctx.cfg.ciChecks;
     if (names.length) {
       const rollup = JSON.parse(
@@ -753,7 +854,12 @@ async function pollCi(ctx, { wait = false } = {}) {
       if (status === "failed") return { status, checks, detail };
     }
     await invalidate(ctx);
-    if (detail.isDraft) await ctx.hub.gh("pr", "ready", ctx.s.pr);
+    assertQaReplay(ctx.dir, ctx.s);
+    const current = qa
+      ? JSON.parse(await ctx.hub.gh("pr", "view", ctx.s.pr, "--json", "headRefOid,isDraft"))
+      : detail;
+    if (current.headRefOid !== ctx.s.sha) throw Error("Remote PR head changed");
+    if (current.isDraft) await ctx.hub.gh("pr", "ready", ctx.s.pr);
     await mark(ctx, "ready");
     releaseSlot(ctx.repo, ctx.id);
     ctx.s.slot = null;
@@ -775,6 +881,7 @@ async function complete(ctx) {
     type: "complete",
     pr: ctx.s.pr,
     report,
+    ...(ctx.s.qaRecipe ? { qaRecipe: recipePath(ctx.dir) } : {}),
   };
 }
 
@@ -808,10 +915,11 @@ async function drive(ctx, { waitCi = false } = {}) {
         if (!result) return delegate(ctx);
         const stale = staleReason(ctx.s, ctx.s.pendingRequest, result);
         if (stale) throw Error("Stale agent result: " + stale);
-        await applyResult(ctx, result);
+        const applied = await applyResult(ctx, result);
         ctx.s.pendingRequest = null;
         ctx.s.lastResultId = result.requestId;
         save(ctx.file, ctx.s);
+        if (applied?.blocked) return blocked(ctx, ctx.s.error);
         continue;
       }
     }
@@ -873,6 +981,8 @@ async function drive(ctx, { waitCi = false } = {}) {
       }
       return issueValidation(ctx);
     }
+    if (ctx.s.stage === "qa-plan") return issueQaPlan(ctx);
+    if (ctx.s.stage === "qa-run") return issueQaRun(ctx);
     if (ctx.s.stage === "ui-test") return issueUiTest(ctx);
     if (ctx.s.stage === "review") return issueReview(ctx);
     if (ctx.s.stage === "publish") {
@@ -896,6 +1006,12 @@ async function drive(ctx, { waitCi = false } = {}) {
     if (ctx.s.stage === "ci") {
       const result = await pollCi(ctx, { wait: waitCi });
       if (result.status === "passed") return complete(ctx);
+      if (result.status === "blocked") {
+        releaseSlot(ctx.repo, ctx.id);
+        ctx.s.slot = null;
+        save(ctx.file, ctx.s);
+        return blocked(ctx, result.qa.reason, "PR stays draft. Fix or rerun browser QA, then use orchestrate next.");
+      }
       if (result.status === "failed") {
         await markRepair(
           ctx,
@@ -1106,7 +1222,13 @@ export function orchestratePreflight(repo, id, { source = "remote", localPath } 
     gitMetadata: path.dirname(repo.store),
     hooks: cfg.hooks,
     remoteRepository: ["Read the ticket from its selected source", "Push the ticket branch", "Create or update its pull request"],
-    optional: ["Start project services and run browser validation if requested"],
+    optional: (state.browserQaPolicy === undefined ? browserQaPolicy(cfg.browserQa) : state.browserQaPolicy)
+      ? []
+      : ["Start project services and run browser validation if requested"],
+    qaRecipe: state.qaRecipeEnabled ?? qaRecipeEnabled(cfg.qaRecipe),
+    requiredBrowserQa: state.browserQaPolicy === undefined
+      ? browserQaPolicy(cfg.browserQa)
+      : state.browserQaPolicy,
   };
 }
 
@@ -1120,6 +1242,8 @@ export async function orchestrateStatus(repo, id) {
     type: "status",
     slot: slotForTicket(repo, id),
     deadline: s.deadline || null,
+    browserQa: s.browserQaEvidence || null,
+    qaRecipe: s.qaRecipe ? recipePath(path.dirname(file)) : null,
     error: s.error || null,
   };
 }

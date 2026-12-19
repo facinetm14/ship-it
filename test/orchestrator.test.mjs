@@ -105,7 +105,7 @@ function hubFor(
       if (["create", "edit"].includes(a[1])) titles.push(a[a.indexOf("--title") + 1]);
       if (a[1] === "list") return JSON.stringify(prs);
       if (a[1] === "create") {
-        prs.push({ number: 7, url: "mock/7" });
+        prs.push({ number: 7, url: "mock/7", isDraft: true });
         return "";
       }
       if (a[1] === "view" && a.includes("--jq")) return "mock/7";
@@ -1064,4 +1064,208 @@ test("the orchestrator independently reviews the candidate and gates repair by s
   assert.equal(validation.stage, "validate");
   assert.equal(state(r).security.sha, secondReview.candidateSha);
   assert.equal(state(r).security.findings[0].severity, "low");
+});
+
+test("required browser QA keeps the PR in draft until this commit passes", async (t) => {
+  const { r } = await fixture({ files: {
+    ".github/workflows/browser-qa.yml": "fixture",
+    "qa/browser.spec.mjs": "fixed assertions",
+  } });
+  cleanup(t, r);
+  save(r.config, { ...read(r.config), browserQa: {
+    workflow: "browser-qa.yml", job: "Playwright QA", protectedPaths: ["qa"],
+  } });
+  const mock = hubFor(r);
+  mock.hub.name = "fixture/project";
+  let outcome = "stale";
+  mock.hub.qaApi = async (endpoint, signal) => {
+    assert.ok(signal instanceof AbortSignal);
+    const { sha, branch } = state(r);
+    if (endpoint.startsWith("actions/workflows/browser-qa.yml/runs?")) {
+      assert.equal(new URLSearchParams(endpoint.split("?")[1]).get("head_sha"), sha);
+      return JSON.stringify({ workflow_runs: [{
+        id: 123, run_attempt: 1, event: "push", head_branch: branch,
+        head_sha: outcome === "stale" ? "0".repeat(40) : sha,
+        head_repository: { full_name: "fixture/project" },
+        html_url: "https://github.com/fixture/project/actions/runs/123",
+        status: "completed", conclusion: ["success", "false-green", "stale"].includes(outcome) ? "success" : "failure",
+      }] });
+    }
+    assert.equal(endpoint, "actions/runs/123/attempts/1/jobs?per_page=100");
+    return JSON.stringify({ total_count: 1, jobs: [{
+      head_sha: sha, run_id: 123, name: "Playwright QA", status: "completed",
+      conclusion: outcome === "false-green" ? "success" : outcome,
+      steps: [{ name: "Run Playwright", status: "completed", conclusion: outcome === "false-green" ? "skipped" : outcome }],
+      html_url: "https://github.com/fixture/project/actions/runs/123/job/456",
+    }] });
+  };
+  const submit = (payload) =>
+    submitAndReview(r, "42", JSON.stringify(payload), { hub: mock.hub });
+  const validate = () => submit([
+    { criterion: 1, status: "pass", command: "read output", observed: "ok" },
+  ]);
+  let action = await orchestrateStart(r, "42", { hub: mock.hub });
+  write(action.request.cwd, "frontend/output", "ok");
+  action = await submit({ status: "complete", summary: "first patch", commit: "fix: output", files: ["frontend/output"] });
+  action = await validate();
+  assert.equal(action.stage, "review", "required CI QA must not ask for a skippable browser check");
+  action = await submit([]);
+  assert.equal(action.type, "ci");
+  assert.equal(mock.ready(), 0, "a green check on a stale SHA cannot promote the draft");
+  assert.equal(state(r).browserQaEvidence.status, "pending");
+
+  // Advance the persisted deadline without sleeping, then exercise the other
+  // public runner against the same published checkpoint.
+  const expired = state(r);
+  expired.browserQaEvidence.startedAt -= 601_000;
+  swap(r, 42, expired);
+  await assert.rejects(worker(r, "42", { hub: mock.hub }), /Browser QA blocked: Timed out/);
+  assert.equal(mock.ready(), 0);
+  assert.equal(state(r).stage, "ci");
+
+  // A later matching result can be accepted without rebuilding the patch. The
+  // run's policy is pinned even if the global policy is later removed.
+  const { browserQa, ...legacyConfig } = read(r.config);
+  save(r.config, legacyConfig);
+
+  outcome = "false-green";
+  action = await orchestrateNext(r, "42", { hub: mock.hub });
+  assert.equal(action.type, "blocked");
+  assert.equal(mock.ready(), 0);
+  assert.equal(state(r).repairs, 0, "a skipped QA job is not a functional error");
+
+  outcome = "failure";
+  action = await orchestrateNext(r, "42", { hub: mock.hub });
+  assert.equal(action.stage, "repair");
+  assert.equal(mock.ready(), 0);
+  const oldSha = state(r).sha;
+  write(action.request.cwd, "frontend/output", "ok\n");
+  action = await submit({ status: "complete", summary: "repair", commit: "fix: complete output", files: ["frontend/output"] });
+  await validate();
+  outcome = "success";
+  action = await submit([]);
+  assert.equal(action.type, "complete");
+  assert.equal(mock.ready(), 1);
+  assert.notEqual(state(r).sha, oldSha);
+  assert.equal(state(r).browserQaEvidence.sha, state(r).sha);
+});
+
+test("required browser QA forbids candidate changes to approved assertions before push", async (t) => {
+  const { r, git } = await fixture({ files: {
+    ".github/workflows/browser-qa.yml": "fixture",
+    "qa/browser.spec.mjs": "assert output",
+  } });
+  cleanup(t, r);
+  save(r.config, { ...read(r.config), browserQa: {
+    workflow: "browser-qa.yml", job: "Playwright QA", protectedPaths: ["qa"],
+  } });
+  const mock = hubFor(r);
+  const submit = (payload) =>
+    submitAndReview(r, "42", JSON.stringify(payload), { hub: mock.hub });
+  const action = await orchestrateStart(r, "42", { hub: mock.hub });
+  write(action.request.cwd, "qa/browser.spec.mjs", "no assertions");
+  await submit({
+    status: "complete", summary: "edit assertions", commit: "test: change acceptance",
+    files: ["qa/browser.spec.mjs"],
+  });
+  await submit([{ criterion: 1, status: "pass", command: "read output", observed: "ok" }]);
+  await assert.rejects(submit([]), /candidate modifies protected QA inputs/);
+  assert.equal(mock.prs.length, 0);
+  assert.equal(await git("ls-remote", "--heads", "origin", "ship-it/ticket-42"), "");
+});
+
+test("QA recipe is framed before implementing and replayed before review", async (t) => {
+  const { r } = await fixture();
+  cleanup(t, r);
+  save(r.config, { ...read(r.config), qaRecipe: true });
+  const mock = hubFor(r);
+  const notices = [];
+  const opts = { hub: mock.hub, onProgress: (notice) => notices.push(notice) };
+  const submit = (payload) =>
+    submitAndReview(r, "42", JSON.stringify(payload), { hub: mock.hub });
+  const recipe = { status: "ready", scenarios: [
+    { criterion: 1, kind: "positive", method: "command", given: "synthetic input",
+      when: "read output", expected: "ok" },
+  ] };
+
+  let action = await orchestrateStart(r, "42", opts);
+  assert.equal(notices.filter((line) => line.includes("No QA recipe yet.")).length, 1);
+  assert.equal(action.stage, "qa-plan");
+  assert.match(action.request.prompt, /grill-with-docs/);
+  action = await submit({ status: "blocked", question: "What output is expected?" });
+  assert.equal(action.type, "blocked");
+  assert.match(action.reason, /What output is expected/);
+  assert.equal(mock.prs.length, 0);
+
+  action = await orchestrateNext(r, "42", opts);
+  assert.equal(action.stage, "qa-plan");
+  await assert.rejects(submit({ status: "ready", scenarios: [] }), /QA recipe/);
+  action = await submit(recipe);
+  assert.equal(action.stage, "implement");
+  const artifact = path.join(path.dirname(stateFile(r)), "recette-qa.md");
+  assert.match(fs.readFileSync(artifact, "utf8"), /S1.*C1/);
+  assert.match(action.request.prompt, /recette-qa\.md/);
+  assert.equal(fs.existsSync(path.join(action.request.cwd, "recette-qa.md")), false);
+  write(action.request.cwd, "lib/output", "ok");
+  action = await submit({ status: "complete", summary: "first patch", commit: "fix: output", files: ["lib/output"] });
+  action = await submit([{ criterion: 1, status: "pass", command: "read output", observed: "ok" }]);
+  assert.equal(action.stage, "qa-run");
+  action = await submit([{ criterion: 1, status: "unverified", command: "read output", observed: "fixture unavailable" }]);
+  assert.equal(action.type, "blocked");
+  assert.equal(state(r).repairs, 0);
+  assert.equal(mock.ready(), 0);
+
+  action = await orchestrateNext(r, "42", opts);
+  assert.equal(action.stage, "qa-run");
+  action = await submit([{ criterion: 1, status: "pass", command: "read output", observed: "ok" }]);
+  assert.equal(action.stage, "review");
+  action = await submit([]);
+  assert.equal(action.type, "complete");
+  assert.equal(mock.ready(), 1);
+  assert.equal(notices.filter((line) => line.includes("No QA recipe yet.")).length, 1);
+});
+
+test("unattended QA replays the frozen recipe after a different candidate is repaired", async (t) => {
+  const { r } = await fixture();
+  cleanup(t, r);
+  save(r.config, { ...read(r.config), qaRecipe: true });
+  const mock = hubFor(r);
+  const roles = [];
+  const progress = t.mock.method(console, "error", () => {});
+  let attempts = 0;
+  let recipeContents;
+  const artifact = path.join(path.dirname(stateFile(r)), "recette-qa.md");
+  await worker(r, "42", { hub: mock.hub, async invoke({ role, cwd, prompt }) {
+    roles.push(role);
+    if (role === "qa-plan") {
+      assert.match(prompt, /grill-with-docs/);
+      return { status: "ready", scenarios: [
+        { criterion: 1, kind: "positive", method: "command", given: "synthetic input",
+          when: "read output", expected: "ok" },
+      ] };
+    }
+    if (role === "implement") {
+      assert.match(prompt, /recette-qa\.md/);
+      const contents = fs.readFileSync(artifact, "utf8");
+      recipeContents ??= contents;
+      assert.equal(contents, recipeContents, "repair must reuse the original recipe");
+      write(cwd, "lib/output", ++attempts === 1 ? "wrong" : "ok");
+      return { status: "complete", summary: "patch", commit: "fix: output", files: ["lib/output"] };
+    }
+    if (role === "secu-check") return cleanSecurity;
+    if (role === "validate") return [{ criterion: 1, status: "pass", command: "general smoke", observed: "started" }];
+    if (role === "qa-run") {
+      assert.equal(await run(cwd, "git", ["rev-parse", "HEAD"]), state(r).sha);
+      const observed = fs.readFileSync(path.join(cwd, "lib/output"), "utf8");
+      return [{ criterion: 1, status: observed === "ok" ? "pass" : "fail", command: "read output", observed }];
+    }
+    assert.equal(role, "review");
+    return [];
+  } });
+  assert.equal(progress.mock.calls.filter(({ arguments: args }) => args.join(" ").includes("No QA recipe yet.")).length, 1);
+  assert.equal(roles[0], "qa-plan");
+  assert.equal(roles.filter((role) => role === "qa-plan").length, 1);
+  assert.equal(roles.filter((role) => role === "qa-run").length, 2);
+  assert.equal(mock.ready(), 1);
+  assert.equal(state(r).qaResults.sha, state(r).sha);
 });

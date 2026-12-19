@@ -1,3 +1,5 @@
+import { approvedRecipe, assertQaReplay, assertRecipe, qaPlanningPrompt, qaRecipeEnabled, qaReplayPrompt, qaReplayResult, recipePath, writeRecipe } from "./qa-recipe.mjs";
+import { assertProtectedQa, browserQaPolicy, browserQaResult, qaPollDelay } from "./browser-qa.mjs";
 import { securityPrompt, securityResult } from "./security.mjs";
 import { awaitDecisionDetailed } from "./decision.mjs";
 import { ciResult, bucket, publishCandidate, diffSize } from "./delivery.mjs";
@@ -53,6 +55,9 @@ export async function worker(
     return;
   }
   const cfg = read(repo.config);
+  if (s.browserQaPolicy === undefined) await mark(s.stage, { browserQaPolicy: browserQaPolicy(cfg.browserQa) });
+  if (s.qaRecipeEnabled === undefined)
+    await mark(s.stage, { qaRecipeEnabled: s.stage === "start" && qaRecipeEnabled(cfg.qaRecipe) });
   const work =
     s.work ||
     path.join(fs.realpathSync(os.tmpdir()), "ship-it-" + randomUUID());
@@ -155,6 +160,8 @@ export async function worker(
           ),
       )
       .digest("hex");
+    if (s.stage === "qa-plan" && s.specHash && s.specHash !== specHash)
+      await mark("qa-plan", { specHash, title: issue.title });
     if (s.specHash && s.specHash !== specHash)
       throw Error(
         "Ticket or approved spec changed. Confirm the new scope and resume --recheck.",
@@ -184,9 +191,24 @@ export async function worker(
     await provisionWorktree(repo, work);
     fs.mkdirSync(env.SHIP_IT_DATA, { recursive: true });
     if (s.stage === "start") {
+      if (s.qaRecipeEnabled && !s.qaRecipe) console.error(`#${id} No QA recipe yet. Ship It will prepare one before coding.`);
       await hooks("setup");
-      await mark("implement");
+      await mark(s.qaRecipeEnabled ? "qa-plan" : "implement");
     }
+    const qaSandbox = async (sha, callback) => {
+      const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "ship-it-qa-"));
+      await git("worktree", "add", "--detach", sandbox, sha);
+      try {
+        await provisionWorktree(repo, sandbox);
+        const result = await callback(sandbox);
+        if ((await run(sandbox, "git", ["rev-parse", "HEAD"])) !== sha ||
+            (await run(sandbox, "git", ["status", "--porcelain", "--untracked-files=no"])))
+          throw Error("QA agent changed the isolated checkout");
+        return result;
+      } finally {
+        await git("worktree", "remove", "--force", sandbox);
+      }
+    };
     const invalidate = async () => {
       if (s.sha && ((await head()) !== s.sha || !(await clean())))
         throw Error(
@@ -194,7 +216,21 @@ export async function worker(
         );
     };
     for (;;) {
+      if (s.stage === "qa-plan") {
+        const raw = await qaSandbox(s.base, (sandbox) =>
+          call("qa-plan", qaPlanningPrompt({
+            brief, criteria,
+            guidance: skillGuidance(repo, cfg.agent, "qa"),
+            grill: skillGuidance(repo, cfg.agent, "grill-with-docs"),
+            browserAvailable: Boolean(s.browserQaPolicy),
+          }), sandbox));
+        const recipe = approvedRecipe(raw, criteria, s);
+        if (recipe.question) throw Error("QA plan blocked: " + recipe.question);
+        writeRecipe(dir, recipe);
+        await mark("implement", { qaRecipe: recipe });
+      }
       if (s.stage === "implement" || s.stage === "repair") {
+        assertRecipe(dir, s);
         if (s.stage === "repair" && repairExhausted(s))
           throw Error(
             "Repair limit reached. Resolve in the worktree and resume --recheck.",
@@ -205,7 +241,9 @@ export async function worker(
           "implement",
           implementationPrompt({
             guidance,
-            brief,
+            brief: brief + (s.qaRecipeEnabled
+              ? "\nRead the fixed QA recipe at " + recipePath(dir) + " for TDD examples; never adjust its acceptance assertions."
+              : ""),
             contextFile: implementationContext(dir, s),
           }),
         );
@@ -347,7 +385,11 @@ export async function worker(
               const failures = rows.filter((r) => r.status === "fail");
               if (failures.length)
                 throw new RepairRequired(JSON.stringify(failures));
-              const uiChanged = await frontendChanged();
+              if (s.qaRecipeEnabled) {
+                await mark("qa-run", { validation: rows });
+                continue;
+              }
+              const uiChanged = !s.browserQaPolicy && await frontendChanged();
               const needsUiDecision = uiChanged && !s.uiDecision;
               if (needsUiDecision) {
                 await mark("ui-decision", {
@@ -402,6 +444,29 @@ export async function worker(
           await mark("repair", { feedback: repairFeedback(e.message, evidence), repairs: s.repairs + 1 });
           continue;
         }
+      }
+      if (s.stage === "qa-run") {
+        const prompt = qaReplayPrompt(dir, s, skillGuidance(repo, cfg.agent, "qa"));
+        const raw = await qaSandbox(s.sha, async (sandbox) => {
+          await hooks("setup", sandbox);
+          return call("qa-run", prompt, sandbox);
+        });
+        assertRecipe(dir, s);
+        const rows = qaReplayResult(raw, s);
+        const qaResults = { sha: s.sha, rows };
+        if (rows.some((r) => r.status === "fail")) {
+          await mark("repair", {
+            qaResults, repairs: s.repairs + 1,
+            feedback: repairFeedback("QA recipe failed: " + JSON.stringify(rows), log),
+          });
+          continue;
+        }
+        await mark("qa-run", { qaResults });
+        if (rows.some((r) => r.status === "unverified"))
+          throw Error("QA recipe unverified: " + rows.filter((r) => r.status === "unverified")
+            .map((r) => "S" + r.criterion + ": " + r.observed).join("; "));
+        await mark("review");
+        continue;
       }
       if (s.stage === "ui-test") {
         const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "ship-it-ui-"));
@@ -468,6 +533,23 @@ export async function worker(
           await hub.gh("pr", "view", s.pr, "--json", "headRefOid,isDraft"),
         );
         if (detail.headRefOid !== s.sha) throw Error("Remote PR head changed");
+        await assertProtectedQa(git, s);
+        const qa = await browserQaResult(hub, s);
+        if (qa) {
+          await mark("ci", { browserQaEvidence: qa });
+          if (qa.status === "pending") {
+            await sleep(qaPollDelay(s));
+            continue;
+          }
+          if (qa.status === "blocked") throw Error("Browser QA blocked: " + qa.reason);
+          if (qa.status === "failed") {
+            await mark("repair", {
+              repairs: s.repairs + 1,
+              feedback: repairFeedback(qa.reason + " at " + (qa.url || s.pr), log),
+            });
+            continue;
+          }
+        }
         const names = cfg.ciChecks;
         if (names.length) {
           const rollup = JSON.parse(
@@ -491,7 +573,12 @@ export async function worker(
           }
         }
         await invalidate();
-        if (detail.isDraft) await hub.gh("pr", "ready", s.pr);
+        assertQaReplay(dir, s);
+        const current = qa
+          ? JSON.parse(await hub.gh("pr", "view", s.pr, "--json", "headRefOid,isDraft"))
+          : detail;
+        if (current.headRefOid !== s.sha) throw Error("Remote PR head changed");
+        if (current.isDraft) await hub.gh("pr", "ready", s.pr);
         await mark("ready");
         return;
       }

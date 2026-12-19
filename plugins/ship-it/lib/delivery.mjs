@@ -1,3 +1,5 @@
+import { assertQaReplay } from "./qa-recipe.mjs";
+import { assertProtectedQa } from "./browser-qa.mjs";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -47,6 +49,8 @@ export async function publishCandidate({
   localPath,
   issue,
 }) {
+  assertQaReplay(dir, s);
+  await assertProtectedQa(git, s);
   const ticket = source === "remote" ? "#" + id + " " : "";
   const title = issue.title.trim();
   const ticketTitle = title.startsWith(ticket) ? title.slice(ticket.length) : title;
@@ -65,7 +69,8 @@ export async function publishCandidate({
     await git("diff", "--numstat", "-z", "--no-renames", s.base + "...HEAD"),
     cfg.generated || [],
   );
-  await git("push", "origin", "HEAD:refs/heads/" + branch);
+  const push = () => git("push", "origin", "HEAD:refs/heads/" + branch);
+  if (!s.browserQaPolicy) await push();
   const prs = JSON.parse(
     await hub.gh(
       "pr",
@@ -77,16 +82,24 @@ export async function publishCandidate({
       "--base",
       hub.branch,
       "--json",
-      "number,url",
+      s.browserQaPolicy ? "number,url,isDraft" : "number,url",
     ),
   );
+  if (s.browserQaPolicy && prs.length && !prs[0].isDraft)
+    await hub.gh("pr", "ready", String(prs[0].number), "--undo");
+  if (s.browserQaPolicy) await push();
   const body = [
     ...(source === "remote" ? ["Closes #" + id] : ["Local ticket: " + localPath]),
     "UI behavior test: " +
-      (s.uiDecision || "skipped, no frontend changes detected"),
+      (s.browserQaPolicy
+        ? "required in GitHub Actions: " + s.browserQaPolicy.job + " (see Checks)"
+        : s.uiDecision || "skipped, no frontend changes detected"),
     ...(s.uiValidation || []).map(
       (r) => "- " + r.observed + " (" + r.command + ")",
     ),
+    ...(s.qaRecipeEnabled && s.qaResults?.sha === s.sha
+      ? ["## QA recipe replay", ...s.qaResults.rows.map((r) => "- Scenario S" + r.criterion + ": " + r.status)]
+      : []),
     "## Review size",
     JSON.stringify(size),
     s.sizeReason || "",
