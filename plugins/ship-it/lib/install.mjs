@@ -40,7 +40,9 @@ export function guidance(repo, agent, name) {
     if (!fs.existsSync(file)) continue;
     const content = fs.readFileSync(file, "utf8");
     // Inline generated relays for isolated agents, while honoring custom entries verbatim.
-    if (file === entry && content.slice(content.indexOf("\n---\n") + 5) === relayBody(path.dirname(entry), local))
+    const relay = content.replace(/\r\n/g, "\n").match(/^---\n[\s\S]*?\n---\n/);
+    if (file === entry && relay &&
+        content.replace(/\r\n/g, "\n").slice(relay[0].length) === relayBody(path.dirname(entry), local))
       continue;
     return `Skill source: ${file}. Resolve relative references from its directory. Look up dependent skills under ${entries}.\n` + content;
   }
