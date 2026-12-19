@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="360" height="355" viewBox="0 0 360 355" role="img" aria-labelledby="title description">
   <title id="title">Ship It workflow</title>
-  <desc id="description">Approved ticket, plan QA if enabled, implement, verify through code review and optional QA execution, then mark the PR ready. A failed verification sends the work back for a fix.</desc>
+  <desc id="description">Approved ticket, plan QA if enabled, implement, verify through code review, optional QA execution and Playwright when required, then mark the PR ready. A failed verification sends the work back for a fix.</desc>
   <defs>
     <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto" markerUnits="strokeWidth">
       <path d="M0 0 7 3.5 0 7Z" fill="#89a2bc"/>
@@ -18,8 +18,9 @@
     <text x="148" y="49">Approved ticket</text>
     <text x="148" y="116">Plan QA</text>
     <text x="148" y="183">Implement</text>
-    <text x="148" y="241">Verify</text>
-    <text x="148" y="257" fill="#d2dfec" font-size="12" font-weight="400">Code review · QA run (optional)</text>
+    <text x="148" y="238" font-size="16">Verify</text>
+    <text x="148" y="251" fill="#d2dfec" font-size="11" font-weight="500">Code review · QA if enabled</text>
+    <text x="148" y="262" fill="#d2dfec" font-size="10" font-weight="400">Playwright if required</text>
     <text x="148" y="317">PR ready</text>
   </g>
   <g fill="none" stroke="#89a2bc" stroke-width="1.8" marker-end="url(#arrow)">
