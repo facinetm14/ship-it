@@ -49,3 +49,7 @@ Clone the Ship It repository. [Repository](https://github.com/facinetm14/ship-it
 ![Ship It workflow](docs/workflow.svg)
 
 Ship It marks the PR ready after CI passes. A human merges it. Ticket reports are saved in `.ship-it/artifact/`.
+
+## Required browser QA
+
+To make a successful Playwright CI job mandatory before Ship It marks a PR ready, see the [browser QA setup and rollout plan](docs/browser-qa-plan.md).

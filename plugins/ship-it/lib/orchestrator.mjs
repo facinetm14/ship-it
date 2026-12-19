@@ -1,3 +1,4 @@
+import { assertProtectedQa, browserQaPolicy, browserQaResult, qaPollDelay } from "./browser-qa.mjs";
 import { securityPrompt, securityResult, securitySchema } from "./security.mjs";
 import fs from "node:fs";
 import os from "node:os";
@@ -135,6 +136,7 @@ function config(repo) {
     cfg.generated.some((p) => typeof p !== "string" || !p.trim())
   )
     throw Error("Set generated to an array of repo-relative paths");
+  browserQaPolicy(cfg.browserQa);
   return cfg;
 }
 
@@ -160,6 +162,10 @@ async function open(repo, id, { hub, jobs = 3, onProgress } = {}) {
   s.runId ||= id + "-" + randomUUID();
   const source = s.source || "remote";
   const cfg = config(repo);
+  if (s.browserQaPolicy === undefined) {
+    s.browserQaPolicy = browserQaPolicy(cfg.browserQa);
+    save(file, s);
+  }
   hub ??= await github(repo.root);
   const issue = source === "local"
     ? readLocalTicket(repo.root, s.localPath)
@@ -522,7 +528,7 @@ async function applyValidation(ctx, result) {
     await markRepair(ctx, JSON.stringify(failures));
     return;
   }
-  const uiChanged = await ctx.frontendChanged();
+  const uiChanged = !ctx.s.browserQaPolicy && await ctx.frontendChanged();
   if (uiChanged && !ctx.s.uiDecision) {
     await mark(ctx, "ui-decision", {
       validation: rows,
@@ -729,6 +735,17 @@ async function pollCi(ctx, { wait = false } = {}) {
       await ctx.hub.gh("pr", "view", ctx.s.pr, "--json", "headRefOid,isDraft"),
     );
     if (detail.headRefOid !== ctx.s.sha) throw Error("Remote PR head changed");
+    await assertProtectedQa(ctx.git, ctx.s);
+    const qa = await browserQaResult(ctx.hub, ctx.s);
+    if (qa) {
+      await mark(ctx, "ci", { browserQaEvidence: qa });
+      if (qa.status === "pending") {
+        if (!wait) return { status: "pending", checks: [qa], qa };
+        await sleep(qaPollDelay(ctx.s));
+        continue;
+      }
+      if (qa.status !== "passed") return { status: qa.status, checks: [qa], qa };
+    }
     const names = ctx.cfg.ciChecks;
     if (names.length) {
       const rollup = JSON.parse(
@@ -753,7 +770,11 @@ async function pollCi(ctx, { wait = false } = {}) {
       if (status === "failed") return { status, checks, detail };
     }
     await invalidate(ctx);
-    if (detail.isDraft) await ctx.hub.gh("pr", "ready", ctx.s.pr);
+    const current = qa
+      ? JSON.parse(await ctx.hub.gh("pr", "view", ctx.s.pr, "--json", "headRefOid,isDraft"))
+      : detail;
+    if (current.headRefOid !== ctx.s.sha) throw Error("Remote PR head changed");
+    if (current.isDraft) await ctx.hub.gh("pr", "ready", ctx.s.pr);
     await mark(ctx, "ready");
     releaseSlot(ctx.repo, ctx.id);
     ctx.s.slot = null;
@@ -896,6 +917,12 @@ async function drive(ctx, { waitCi = false } = {}) {
     if (ctx.s.stage === "ci") {
       const result = await pollCi(ctx, { wait: waitCi });
       if (result.status === "passed") return complete(ctx);
+      if (result.status === "blocked") {
+        releaseSlot(ctx.repo, ctx.id);
+        ctx.s.slot = null;
+        save(ctx.file, ctx.s);
+        return blocked(ctx, result.qa.reason, "PR stays draft. Fix or rerun browser QA, then use orchestrate next.");
+      }
       if (result.status === "failed") {
         await markRepair(
           ctx,
@@ -1106,7 +1133,12 @@ export function orchestratePreflight(repo, id, { source = "remote", localPath } 
     gitMetadata: path.dirname(repo.store),
     hooks: cfg.hooks,
     remoteRepository: ["Read the ticket from its selected source", "Push the ticket branch", "Create or update its pull request"],
-    optional: ["Start project services and run browser validation if requested"],
+    optional: (state.browserQaPolicy === undefined ? browserQaPolicy(cfg.browserQa) : state.browserQaPolicy)
+      ? []
+      : ["Start project services and run browser validation if requested"],
+    requiredBrowserQa: state.browserQaPolicy === undefined
+      ? browserQaPolicy(cfg.browserQa)
+      : state.browserQaPolicy,
   };
 }
 
@@ -1120,6 +1152,7 @@ export async function orchestrateStatus(repo, id) {
     type: "status",
     slot: slotForTicket(repo, id),
     deadline: s.deadline || null,
+    browserQa: s.browserQaEvidence || null,
     error: s.error || null,
   };
 }

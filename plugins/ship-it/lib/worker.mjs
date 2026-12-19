@@ -1,3 +1,4 @@
+import { assertProtectedQa, browserQaPolicy, browserQaResult, qaPollDelay } from "./browser-qa.mjs";
 import { securityPrompt, securityResult } from "./security.mjs";
 import { awaitDecisionDetailed } from "./decision.mjs";
 import { ciResult, bucket, publishCandidate, diffSize } from "./delivery.mjs";
@@ -53,6 +54,7 @@ export async function worker(
     return;
   }
   const cfg = read(repo.config);
+  if (s.browserQaPolicy === undefined) await mark(s.stage, { browserQaPolicy: browserQaPolicy(cfg.browserQa) });
   const work =
     s.work ||
     path.join(fs.realpathSync(os.tmpdir()), "ship-it-" + randomUUID());
@@ -347,7 +349,7 @@ export async function worker(
               const failures = rows.filter((r) => r.status === "fail");
               if (failures.length)
                 throw new RepairRequired(JSON.stringify(failures));
-              const uiChanged = await frontendChanged();
+              const uiChanged = !s.browserQaPolicy && await frontendChanged();
               const needsUiDecision = uiChanged && !s.uiDecision;
               if (needsUiDecision) {
                 await mark("ui-decision", {
@@ -468,6 +470,23 @@ export async function worker(
           await hub.gh("pr", "view", s.pr, "--json", "headRefOid,isDraft"),
         );
         if (detail.headRefOid !== s.sha) throw Error("Remote PR head changed");
+        await assertProtectedQa(git, s);
+        const qa = await browserQaResult(hub, s);
+        if (qa) {
+          await mark("ci", { browserQaEvidence: qa });
+          if (qa.status === "pending") {
+            await sleep(qaPollDelay(s));
+            continue;
+          }
+          if (qa.status === "blocked") throw Error("Browser QA blocked: " + qa.reason);
+          if (qa.status === "failed") {
+            await mark("repair", {
+              repairs: s.repairs + 1,
+              feedback: repairFeedback(qa.reason + " at " + (qa.url || s.pr), log),
+            });
+            continue;
+          }
+        }
         const names = cfg.ciChecks;
         if (names.length) {
           const rollup = JSON.parse(
@@ -491,7 +510,11 @@ export async function worker(
           }
         }
         await invalidate();
-        if (detail.isDraft) await hub.gh("pr", "ready", s.pr);
+        const current = qa
+          ? JSON.parse(await hub.gh("pr", "view", s.pr, "--json", "headRefOid,isDraft"))
+          : detail;
+        if (current.headRefOid !== s.sha) throw Error("Remote PR head changed");
+        if (current.isDraft) await hub.gh("pr", "ready", s.pr);
         await mark("ready");
         return;
       }

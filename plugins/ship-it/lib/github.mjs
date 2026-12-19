@@ -59,6 +59,11 @@ export async function github(root) {
   );
   const api = (endpoint, ...args) =>
     gh("api", "repos/" + info.nameWithOwner + "/" + endpoint, ...args);
+  const qaApi = (endpoint, signal) =>
+    run(root, "gh", ["api", "repos/" + info.nameWithOwner + "/" + endpoint], {
+      env: { GH_REPO: match[1] },
+      signal,
+    });
   async function list(endpoint) {
     const rows = [];
     const [pathname, query] = endpoint.split("?");
@@ -104,7 +109,7 @@ export async function github(root) {
     );
     return JSON.parse(data).length > 0;
   }
-  return { gh, api, list, issue, merged, branch, name: info.nameWithOwner };
+  return { gh, api, qaApi, list, issue, merged, branch, name: info.nameWithOwner };
 }
 export function validateGraph(graph) {
   if (
