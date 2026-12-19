@@ -40,6 +40,12 @@ function render(s, usage) {
               : "Skipped (no frontend change detected)"
     }`,
   ];
+  if (s.qaRecipeEnabled) {
+    lines.push("- **QA recipe:** " + (s.qaRecipe ? "`recette-qa.md` in the ticket run directory" : "Not framed yet"));
+    if (s.qaResults && s.qaResults.sha === s.sha)
+      for (const row of s.qaResults.rows)
+        lines.push(`  - S${row.criterion}: ${row.status} — ${row.observed} (${row.command})`);
+  }
   if (s.optional?.length || s.feedback) {
     lines.push(
       `- **Optional review fixes:** ${

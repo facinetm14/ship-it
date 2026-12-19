@@ -1,3 +1,4 @@
+import { assertQaReplay } from "./qa-recipe.mjs";
 import { assertProtectedQa } from "./browser-qa.mjs";
 import fs from "node:fs";
 import path from "node:path";
@@ -48,6 +49,7 @@ export async function publishCandidate({
   localPath,
   issue,
 }) {
+  assertQaReplay(dir, s);
   await assertProtectedQa(git, s);
   const ticket = source === "remote" ? "#" + id + " " : "";
   const title = issue.title.trim();
@@ -95,6 +97,9 @@ export async function publishCandidate({
     ...(s.uiValidation || []).map(
       (r) => "- " + r.observed + " (" + r.command + ")",
     ),
+    ...(s.qaRecipeEnabled && s.qaResults?.sha === s.sha
+      ? ["## QA recipe replay", ...s.qaResults.rows.map((r) => "- Scenario S" + r.criterion + ": " + r.status)]
+      : []),
     "## Review size",
     JSON.stringify(size),
     s.sizeReason || "",

@@ -66,7 +66,7 @@ export async function agent({ engine, cwd, dir, role, prompt, env, onUsage }) {
         "--ephemeral",
         "--json",
         "-s",
-        ["review", "secu-check"].includes(role) ? "read-only" : "workspace-write",
+        ["review", "secu-check", "qa-plan"].includes(role) ? "read-only" : "workspace-write",
         "-o",
         filename,
         "-",
@@ -100,7 +100,7 @@ export async function agent({ engine, cwd, dir, role, prompt, env, onUsage }) {
   } else throw Error("Unsupported agent " + engine);
   if (!result) throw Error("Missing agent result. See " + log);
   if (usage) fs.writeFileSync(filename + ".usage.json", JSON.stringify(usage));
-  if (role === "validate") verifyActions(result, actions);
+  if (["validate", "qa-run"].includes(role)) verifyActions(result, actions);
   return result;
 }
 export function verifyActions(raw, actions) {

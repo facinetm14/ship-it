@@ -89,3 +89,33 @@ jobs:
           path: test-results/
           retention-days: 7
 ```
+
+## Ticket-level recipe before implementation
+
+Set `"qaRecipe": true` in the trusted project configuration to enable both
+`qa-plan` and `qa-run` for newly started tickets, without adding a CLI flag.
+Still configure `browserQa` separately for any ticket that needs a browser
+scenario. The existing default is unchanged for projects not opting in.
+
+- **Frame:** the installed QA skill uses the questioning part of
+  `grill-with-docs` against the approved spec and base checkout, before the
+  implementer starts. A material unknown blocks the stage with a question. Resolve
+  it in the approved ticket/spec before resuming; Ship It does not publish or
+  approve new product rules.
+- **Write:** Ship It validates coverage of every approved criterion and renders
+  `recette-qa.md` in the ticket run directory, outside the candidate worktree.
+  Criteria and scenarios get separate IDs, such as C1 and S1. It is intentionally
+  visible to the implementer for TDD, pinned to the approved scope and reused
+  for repair. The runner rejects drift in the artifact before proceeding.
+- **Replay:** after implementation and validation, a distinct QA role in a clean
+  candidate worktree replays the recipe, using Playwright for browser scenarios.
+  A functional failure goes to bounded repair; unverified means blocked. The
+  report records verdicts for the candidate SHA and links trusted CI evidence
+  when available. The recipe is not a program: it does not automatically create
+  trusted Playwright tests or guarantee that the configured CI suite covers every
+  generated scenario. Configure and maintain the approved CI suite separately.
+
+Keep business rules and representative examples visible. If independent
+held-out variants are valuable, add them via a separately maintained CI suite
+without changing the approved rules. Risk-specific project policies and stronger
+runner isolation are future work, not automatic behavior of this feature.

@@ -1173,3 +1173,93 @@ test("required browser QA forbids candidate changes to approved assertions befor
   assert.equal(mock.prs.length, 0);
   assert.equal(await git("ls-remote", "--heads", "origin", "ship-it/ticket-42"), "");
 });
+
+test("QA recipe is framed before implementing and replayed before review", async (t) => {
+  const { r } = await fixture();
+  cleanup(t, r);
+  save(r.config, { ...read(r.config), qaRecipe: true });
+  const mock = hubFor(r);
+  const submit = (payload) =>
+    submitAndReview(r, "42", JSON.stringify(payload), { hub: mock.hub });
+  const recipe = { status: "ready", scenarios: [
+    { criterion: 1, kind: "positive", method: "command", given: "synthetic input",
+      when: "read output", expected: "ok" },
+  ] };
+
+  let action = await orchestrateStart(r, "42", { hub: mock.hub });
+  assert.equal(action.stage, "qa-plan");
+  assert.match(action.request.prompt, /grill-with-docs/);
+  action = await submit({ status: "blocked", question: "What output is expected?" });
+  assert.equal(action.type, "blocked");
+  assert.match(action.reason, /What output is expected/);
+  assert.equal(mock.prs.length, 0);
+
+  action = await orchestrateNext(r, "42", { hub: mock.hub });
+  assert.equal(action.stage, "qa-plan");
+  await assert.rejects(submit({ status: "ready", scenarios: [] }), /QA recipe/);
+  action = await submit(recipe);
+  assert.equal(action.stage, "implement");
+  const artifact = path.join(path.dirname(stateFile(r)), "recette-qa.md");
+  assert.match(fs.readFileSync(artifact, "utf8"), /S1.*C1/);
+  assert.match(action.request.prompt, /recette-qa\.md/);
+  assert.equal(fs.existsSync(path.join(action.request.cwd, "recette-qa.md")), false);
+  write(action.request.cwd, "lib/output", "ok");
+  action = await submit({ status: "complete", summary: "first patch", commit: "fix: output", files: ["lib/output"] });
+  action = await submit([{ criterion: 1, status: "pass", command: "read output", observed: "ok" }]);
+  assert.equal(action.stage, "qa-run");
+  action = await submit([{ criterion: 1, status: "unverified", command: "read output", observed: "fixture unavailable" }]);
+  assert.equal(action.type, "blocked");
+  assert.equal(state(r).repairs, 0);
+  assert.equal(mock.ready(), 0);
+
+  action = await orchestrateNext(r, "42", { hub: mock.hub });
+  assert.equal(action.stage, "qa-run");
+  action = await submit([{ criterion: 1, status: "pass", command: "read output", observed: "ok" }]);
+  assert.equal(action.stage, "review");
+  action = await submit([]);
+  assert.equal(action.type, "complete");
+  assert.equal(mock.ready(), 1);
+});
+
+test("unattended QA replays the frozen recipe after a different candidate is repaired", async (t) => {
+  const { r } = await fixture();
+  cleanup(t, r);
+  save(r.config, { ...read(r.config), qaRecipe: true });
+  const mock = hubFor(r);
+  const roles = [];
+  let attempts = 0;
+  let recipeContents;
+  const artifact = path.join(path.dirname(stateFile(r)), "recette-qa.md");
+  await worker(r, "42", { hub: mock.hub, async invoke({ role, cwd, prompt }) {
+    roles.push(role);
+    if (role === "qa-plan") {
+      assert.match(prompt, /grill-with-docs/);
+      return { status: "ready", scenarios: [
+        { criterion: 1, kind: "positive", method: "command", given: "synthetic input",
+          when: "read output", expected: "ok" },
+      ] };
+    }
+    if (role === "implement") {
+      assert.match(prompt, /recette-qa\.md/);
+      const contents = fs.readFileSync(artifact, "utf8");
+      recipeContents ??= contents;
+      assert.equal(contents, recipeContents, "repair must reuse the original recipe");
+      write(cwd, "lib/output", ++attempts === 1 ? "wrong" : "ok");
+      return { status: "complete", summary: "patch", commit: "fix: output", files: ["lib/output"] };
+    }
+    if (role === "secu-check") return cleanSecurity;
+    if (role === "validate") return [{ criterion: 1, status: "pass", command: "general smoke", observed: "started" }];
+    if (role === "qa-run") {
+      assert.equal(await run(cwd, "git", ["rev-parse", "HEAD"]), state(r).sha);
+      const observed = fs.readFileSync(path.join(cwd, "lib/output"), "utf8");
+      return [{ criterion: 1, status: observed === "ok" ? "pass" : "fail", command: "read output", observed }];
+    }
+    assert.equal(role, "review");
+    return [];
+  } });
+  assert.equal(roles[0], "qa-plan");
+  assert.equal(roles.filter((role) => role === "qa-plan").length, 1);
+  assert.equal(roles.filter((role) => role === "qa-run").length, 2);
+  assert.equal(mock.ready(), 1);
+  assert.equal(state(r).qaResults.sha, state(r).sha);
+});
