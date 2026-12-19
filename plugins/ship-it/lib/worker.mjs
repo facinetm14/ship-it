@@ -191,6 +191,7 @@ export async function worker(
     await provisionWorktree(repo, work);
     fs.mkdirSync(env.SHIP_IT_DATA, { recursive: true });
     if (s.stage === "start") {
+      if (s.qaRecipeEnabled && !s.qaRecipe) console.error(`#${id} No QA recipe yet. Ship It will prepare one before coding.`);
       await hooks("setup");
       await mark(s.qaRecipeEnabled ? "qa-plan" : "implement");
     }

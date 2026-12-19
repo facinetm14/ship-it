@@ -1179,6 +1179,8 @@ test("QA recipe is framed before implementing and replayed before review", async
   cleanup(t, r);
   save(r.config, { ...read(r.config), qaRecipe: true });
   const mock = hubFor(r);
+  const notices = [];
+  const opts = { hub: mock.hub, onProgress: (notice) => notices.push(notice) };
   const submit = (payload) =>
     submitAndReview(r, "42", JSON.stringify(payload), { hub: mock.hub });
   const recipe = { status: "ready", scenarios: [
@@ -1186,7 +1188,8 @@ test("QA recipe is framed before implementing and replayed before review", async
       when: "read output", expected: "ok" },
   ] };
 
-  let action = await orchestrateStart(r, "42", { hub: mock.hub });
+  let action = await orchestrateStart(r, "42", opts);
+  assert.equal(notices.filter((line) => line.includes("No QA recipe yet.")).length, 1);
   assert.equal(action.stage, "qa-plan");
   assert.match(action.request.prompt, /grill-with-docs/);
   action = await submit({ status: "blocked", question: "What output is expected?" });
@@ -1194,7 +1197,7 @@ test("QA recipe is framed before implementing and replayed before review", async
   assert.match(action.reason, /What output is expected/);
   assert.equal(mock.prs.length, 0);
 
-  action = await orchestrateNext(r, "42", { hub: mock.hub });
+  action = await orchestrateNext(r, "42", opts);
   assert.equal(action.stage, "qa-plan");
   await assert.rejects(submit({ status: "ready", scenarios: [] }), /QA recipe/);
   action = await submit(recipe);
@@ -1212,13 +1215,14 @@ test("QA recipe is framed before implementing and replayed before review", async
   assert.equal(state(r).repairs, 0);
   assert.equal(mock.ready(), 0);
 
-  action = await orchestrateNext(r, "42", { hub: mock.hub });
+  action = await orchestrateNext(r, "42", opts);
   assert.equal(action.stage, "qa-run");
   action = await submit([{ criterion: 1, status: "pass", command: "read output", observed: "ok" }]);
   assert.equal(action.stage, "review");
   action = await submit([]);
   assert.equal(action.type, "complete");
   assert.equal(mock.ready(), 1);
+  assert.equal(notices.filter((line) => line.includes("No QA recipe yet.")).length, 1);
 });
 
 test("unattended QA replays the frozen recipe after a different candidate is repaired", async (t) => {
@@ -1227,6 +1231,7 @@ test("unattended QA replays the frozen recipe after a different candidate is rep
   save(r.config, { ...read(r.config), qaRecipe: true });
   const mock = hubFor(r);
   const roles = [];
+  const progress = t.mock.method(console, "error", () => {});
   let attempts = 0;
   let recipeContents;
   const artifact = path.join(path.dirname(stateFile(r)), "recette-qa.md");
@@ -1257,6 +1262,7 @@ test("unattended QA replays the frozen recipe after a different candidate is rep
     assert.equal(role, "review");
     return [];
   } });
+  assert.equal(progress.mock.calls.filter(({ arguments: args }) => args.join(" ").includes("No QA recipe yet.")).length, 1);
   assert.equal(roles[0], "qa-plan");
   assert.equal(roles.filter((role) => role === "qa-plan").length, 1);
   assert.equal(roles.filter((role) => role === "qa-run").length, 2);

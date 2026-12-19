@@ -384,6 +384,7 @@ async function initialize(ctx) {
   await provisionWorktree(ctx.repo, work);
   fs.mkdirSync(env.SHIP_IT_DATA, { recursive: true });
   if (s.stage === "start") {
+    if (s.qaRecipeEnabled && !s.qaRecipe) ctx.onProgress?.(`#${id} No QA recipe yet. Ship It will prepare one before coding.`);
     await runHooks(ctx, "setup", work);
     await mark(ctx, s.qaRecipeEnabled ? "qa-plan" : "implement");
   }
